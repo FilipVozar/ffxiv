@@ -2,6 +2,10 @@
 
 ## HuntFlag
 
+### 1.5.0
+- Steer to the mark: once the mark has loaded in, the macro heads for its exact position instead of the conductor's flag, and re-paths if it wanders or gets pulled (`SteerToMark`, `SteerDistance`). The current path keeps running while the new one is planned.
+- Once found, the mark is followed by its ID, even if it then moves further than `TargetRadius` from the flag.
+
 ### 1.4.0
 - Fixed: a new flag while the macro was running could leave you standing still. SND never runs a second copy of a running macro, so the run that's already going now follows the flag itself:
   - New flag while travelling: switches to it immediately.

@@ -1,7 +1,7 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.4.0
+version: 1.5.0
 description: >-
   Hunt-train flag mover for A-rank trains. Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
@@ -93,6 +93,18 @@ configs:
     max: 60
     section: Targeting
     description: Seconds to keep trying to target after arriving.
+  SteerToMark:
+    default: true
+    type: bool
+    section: Targeting
+    description: Once the mark has loaded in, head for its exact position instead of the conductor's flag.
+  SteerDistance:
+    default: 10
+    type: int
+    min: 3
+    max: 100
+    section: Targeting
+    description: Yalms. Re-path when the mark is at least this far from where we're heading (it was off the flag, or moved).
   AutoBossMod:
     default: true
     type: bool
@@ -235,6 +247,8 @@ local TARGET_RANK   = ({ B = 1, A = 2, S = 3 })[cfg("TargetRank", "A")]  -- nil 
 local TARGET_RADIUS = cfg("TargetRadius", 60)
 local TARGET_WAIT   = cfg("TargetWait", 5)
 local TARGET_CONFIRM= cfg("TargetConfirm", 45)
+local STEER         = cfg("SteerToMark", true)
+local STEER_DIST    = cfg("SteerDistance", 10)
 
 local AUTO_BOSSMOD  = cfg("AutoBossMod", true)
 local BOSSMOD_ON    = commandList(cfg("BossModOn", "/vbm ar activate VBM AI; /vbm ar activate VBM Default"))
@@ -257,7 +271,7 @@ local STUCK_GRACE   = cfg("StuckGrace", 1.0)
 
 local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.4.0"
+local VERSION       = "1.5.0"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"
@@ -394,6 +408,7 @@ end
 -- Finds the hunt mark nearest the flag: a BattleNpc that is a NotoriousMonster of
 -- TARGET_RANK, alive, hostile, targetable, within TARGET_RADIUS of the flag.
 -- Anything else (players, other mobs, other ranks, a mark elsewhere) is ignored.
+local trackId = nil       -- EntityId of the mark once found; followed even if it moves away from the flag
 local function findMark()
     local best, bestD = nil, TARGET_RADIUS
     for idx = 0, Svc.Objects.Length - 1 do
@@ -401,12 +416,15 @@ local function findMark()
         if e and string.find(tostring(e.Type), "BattleNpc", 1, true) then
             local pos = e.Position
             local dd = dist(pos.X, pos.Z, target.x, target.z)
-            if dd < bestD and e.CurrentHp > 0 and e.IsTargetable and e.IsHostile then
+            if trackId and e.EntityId == trackId then
+                if e.CurrentHp > 0 then return e, dd end
+            elseif dd < bestD and e.CurrentHp > 0 and e.IsTargetable and e.IsHostile then
                 local rank = e.HuntRank
                 if rank > 0 and (TARGET_RANK == nil or rank == TARGET_RANK) then best, bestD = e, dd end
             end
         end
     end
+    if best then trackId = best.EntityId end
     return best, bestD
 end
 
@@ -492,15 +510,41 @@ end
 -- learn flying speed on arrival, then keep trying TARGET_WAIT more seconds if needed.
 local function finish(flightStart, d0)
     local arrivedAt = nil
+    local dest = { x = target.x, z = target.z }          -- where vnav is currently heading
+    local lastSteer = -1e9
     yield(POLL)
     for i = 0, 3000 do                                   -- up to ~5 min
         if superseded() then return end
         if i % 2 == 0 then targetStep(arrivedAt ~= nil) end
+
+        -- Steer to the mark: once it has loaded in, its exact position beats the
+        -- conductor's flag. Re-path when it's SteerDistance or more from where we're
+        -- heading (flag was off, or the mob wandered / got pulled). The current path
+        -- keeps running while vnav plans the new one.
+        if STEER and not arrivedAt and i % 3 == 1 and now() - lastSteer > 1
+           and not IPC.vnavmesh.PathfindInProgress() then
+            local ok, mark = pcall(findMark)
+            if ok and mark then
+                local m = mark.Position
+                local q = Entity.Player.Position
+                if dist(m.X, m.Z, dest.x, dest.z) >= STEER_DIST and dist(q.X, q.Z, m.X, m.Z) > 8 then
+                    local fly = Svc.Condition[Mounted] and Player.CanFly
+                    local okP, started = pcall(function() return IPC.vnavmesh.PathfindAndMoveTo(Vector3(m.X, m.Y, m.Z), fly) end)
+                    lastSteer = now()
+                    if okP and started ~= false then
+                        log(string.format("mark is %.0fy from %s, heading to it", dist(m.X, m.Z, dest.x, dest.z),
+                            (dest.x == target.x and dest.z == target.z) and "the flag" or "its last position"))
+                        dest = { x = m.X, z = m.Z }
+                    end
+                end
+            end
+        end
+
         if not arrivedAt and not IPC.vnavmesh.IsRunning() and not IPC.vnavmesh.PathfindInProgress() then
             arrivedAt = now()
             local q = Entity.Player.Position
             local secs = flightStart and (arrivedAt - flightStart) or 0
-            if LEARN and flightStart and dist(q.X, q.Z, target.x, target.z) < 15 and secs > 3 then
+            if LEARN and flightStart and dist(q.X, q.Z, dest.x, dest.z) < 15 and secs > 3 then
                 local s = d0 / secs
                 FLY_SPEED, flyN = blend(FLY_SPEED, flyN, s), flyN + 1
                 saveLearned()
@@ -848,7 +892,7 @@ end
 while true do
     touch(true)
     tgt = { done = not AUTO_TARGET, broken = false, lastSetId = nil, clears = 0 }
-    fightPos = nil
+    fightPos, trackId = nil, nil
     handle()
     local f = getFlag()
     if f == nil or owns(f) then break end

@@ -10,7 +10,7 @@ FINAL FANTASY XIV tools and macros.
 2. **Waits until you're on the flag's map.** Cross-zone travel is left to your teleport plugin.
 3. **Picks the fastest way there.** It either flies directly or teleports to a closer aetheryte on the same map first.
 4. **Flies.** Within 800 yalms, vnavmesh plans the whole route. Further away, it starts immediately on a terrain-following straight line, climbs over unexpected walls, and hands over to vnavmesh at 800 yalms without stopping.
-5. **Targets the A rank at the flag.** It only picks a live, hostile hunt mark of the chosen rank near the flag, and keeps re-targeting until the target sticks.
+5. **Heads for the mark itself, then targets it.** Once the A rank has loaded in, it re-paths to the mob's exact position (conductors' flags can be a bit off, and mobs wander). It only picks a live, hostile hunt mark of the chosen rank near the flag, and keeps re-targeting until the target sticks.
 6. **Turns BossMod on for the fight and off when the mark dies.** It also turns BossMod off at the start of every leg, so it never fights trash while travelling.
 7. **Learns your real teleport time and flying speed**, so the route choice in step 3 improves with use.
 
@@ -54,6 +54,7 @@ SND checks GitHub for a newer commit of the file when it loads (game start or pl
 | Route choice | AetheryteBlacklist | The Macarenses Angle | Aetherytes never to teleport to (`;`-separated), e.g. ones inside a city |
 | Targeting | AutoTarget / TargetRank | on / A | Which hunt mark to target (A, S, B, Any) |
 | Targeting | TargetRadius / TargetConfirm / TargetWait | 60 y / 45 y / 5 s | How close to the flag the mark must be, when the target counts as stuck, how long to keep trying after landing |
+| Targeting | SteerToMark / SteerDistance | on / 10 y | Head for the mark's exact position once it has loaded in; re-path when it's this far from where you're heading |
 | BossMod | AutoBossMod / BossModOn / BossModOff | on / VBM AI + VBM Default | Commands, separated by `;` |
 | BossMod | FightTimeout | 600 s | Turns BossMod off if the kill takes longer than this |
 | Movement | Mount / WalkOnly / NavRange | Roulette / 40 y / 800 y | Mount to use, walk-only distance, distance below which vnavmesh plans the route |
