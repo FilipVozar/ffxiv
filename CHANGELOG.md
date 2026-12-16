@@ -2,6 +2,14 @@
 
 ## HuntFlag
 
+### 1.4.0
+- Fixed: a new flag while the macro was running could leave you standing still. SND never runs a second copy of a running macro, so the run that's already going now follows the flag itself:
+  - New flag while travelling: switches to it immediately.
+  - New flag during a fight: finishes the fight (BossMod stays on), then goes to the new flag.
+  - Re-announcements, including ones near the mark after it was pulled, don't interrupt anything.
+- `DuplicateLeeway` default raised from 30 to 100 yalms (scanned vs. real mob positions can be ~0.7 map units apart). Existing installs keep their saved value.
+- Teleport within the map: the character settles before casting, the cast gets ~1.5 s to start, and there's one retry. Debug output shows the combat, mounted and casting state when a teleport doesn't start.
+
 ### 1.3.0
 - New setting `AetheryteBlacklist`: aetherytes never to teleport to, separated by `;` (default: The Macarenses Angle, whose exit from the city takes longer than flying from the next aetheryte).
 - Debug output names the aetheryte chosen for an in-zone teleport.

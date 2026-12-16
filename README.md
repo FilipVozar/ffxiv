@@ -6,12 +6,12 @@ FINAL FANTASY XIV tools and macros.
 
 [`snd/HuntFlag.lua`](snd/HuntFlag.lua) is a [Something Need Doing](https://github.com/Jaksuhn/SomethingNeedDoing) Lua macro for **A-rank hunt trains**. Run it whenever the conductor posts a flag:
 
-1. **Ignores re-announcements.** A flag within 30 yalms of the current one does nothing while that run is still travelling or fighting, and for 2 minutes after. The same goes for a flag near the mark you're fighting, even if the mob was pulled away from the original flag.
+1. **Follows the conductor.** Re-announcements (a flag within 100 yalms of the current one, or near the mark you're fighting) are ignored. A real new flag mid-flight switches course right away. A new flag mid-fight is handled after the kill. Run it on every flag (for example from HuntTrainAssistant): SND ignores the call if it's already running, and the running macro picks up the new flag itself.
 2. **Waits until you're on the flag's map.** Cross-zone travel is left to your teleport plugin.
 3. **Picks the fastest way there.** It either flies directly or teleports to a closer aetheryte on the same map first.
 4. **Flies.** Within 800 yalms, vnavmesh plans the whole route. Further away, it starts immediately on a terrain-following straight line, climbs over unexpected walls, and hands over to vnavmesh at 800 yalms without stopping.
 5. **Targets the A rank at the flag.** It only picks a live, hostile hunt mark of the chosen rank near the flag, and keeps re-targeting until the target sticks.
-6. **Turns BossMod on for the fight and off when the mark dies.** It also turns BossMod off at the start of every new flag, so it never fights trash while travelling. If the next flag is announced mid-fight, the current fight finishes first, then the macro heads for the next flag.
+6. **Turns BossMod on for the fight and off when the mark dies.** It also turns BossMod off at the start of every leg, so it never fights trash while travelling.
 7. **Learns your real teleport time and flying speed**, so the route choice in step 3 improves with use.
 
 ### Requirements
@@ -48,7 +48,7 @@ SND checks GitHub for a newer commit of the file when it loads (game start or pl
 | Section | Setting | Default | What it does |
 |---|---|---|---|
 | General | Debug | on | Prints decisions and timings in chat |
-| Flags | DuplicateLeeway / DuplicateMemory | 30 y / 120 s | When a new flag counts as a re-announcement (memory starts when the run ends) |
+| Flags | DuplicateLeeway / DuplicateMemory | 100 y / 120 s | When a new flag counts as a re-announcement (memory starts when the run ends) |
 | Route choice | Learn | on | Learns teleport time and flying speed from your trips |
 | Route choice | FlySpeed / TeleportTime / RideSpeed | 13 / 12 / 9 | Starting estimates, used until learned |
 | Route choice | AetheryteBlacklist | The Macarenses Angle | Aetherytes never to teleport to (`;`-separated), e.g. ones inside a city |
