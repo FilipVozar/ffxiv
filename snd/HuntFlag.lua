@@ -1,7 +1,7 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.2.0
+version: 1.3.0
 description: >-
   Hunt-train flag mover for A-rank trains. Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
@@ -57,6 +57,10 @@ configs:
     max: 30.0
     section: Route choice
     description: Ground mount speed (yalms/s) in zones where you can't fly.
+  AetheryteBlacklist:
+    default: The Macarenses Angle
+    section: Route choice
+    description: Aetherytes never to teleport to, separated by semicolons (e.g. ones inside a city where the way out takes long).
   AutoTarget:
     default: true
     type: bool
@@ -201,7 +205,7 @@ local function cfg(name, default)
         elseif type(default) == "number" then return Config.GetFloat(name, default)
         else return Config.GetString(name, default) end
     end)
-    if ok and v ~= nil and v ~= "" then return v end
+    if ok and v ~= nil then return v end
     return default
 end
 
@@ -223,6 +227,8 @@ local LEARN         = cfg("Learn", true)
 local FLY_SPEED     = cfg("FlySpeed", 13)
 local TELEPORT_TIME = cfg("TeleportTime", 12)
 local RIDE_SPEED    = cfg("RideSpeed", 9)
+local AETH_BLACKLIST = {}
+for _, n in ipairs(commandList(cfg("AetheryteBlacklist", "The Macarenses Angle"))) do AETH_BLACKLIST[n:lower()] = true end
 
 local AUTO_TARGET   = cfg("AutoTarget", true)
 local TARGET_RANK   = ({ B = 1, A = 2, S = 3 })[cfg("TargetRank", "A")]  -- nil = any hunt mark
@@ -236,6 +242,7 @@ local BOSSMOD_OFF   = commandList(cfg("BossModOff", "/vbm ar deactivate VBM AI; 
 local FIGHT_TIMEOUT = cfg("FightTimeout", 600)
 
 local MOUNT         = cfg("Mount", "Mount Roulette")
+if MOUNT == "" then MOUNT = "Mount Roulette" end
 local WALK_ONLY     = cfg("WalkOnly", 40)
 local NAV_RANGE     = cfg("NavRange", 800)
 local CLEARANCE     = cfg("Clearance", 20)
@@ -250,7 +257,7 @@ local STUCK_GRACE   = cfg("StuckGrace", 1.0)
 
 local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.2.0"
+local VERSION       = "1.3.0"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"
@@ -579,16 +586,49 @@ end
 -- ----------------------- 4. fly from here, or teleport within this map first? -----------------------
 local speed = Player.CanFly and FLY_SPEED or RIDE_SPEED
 local bestTime, bestAeth = d / speed, nil
-for _, a in ipairs(Svc.AetheryteList) do
+-- attuned aetherytes, 0-based list; falls back to ipairs if indexing doesn't work
+local function aetherytes()
+    local list = {}
+    local ok = pcall(function()
+        local al = Svc.AetheryteList
+        for i = 0, al.Length - 1 do
+            local a = al[i]
+            if a then list[#list + 1] = a end
+        end
+    end)
+    if not ok or #list == 0 then
+        list = {}
+        pcall(function() for _, a in ipairs(Svc.AetheryteList) do list[#list + 1] = a end end)
+    end
+    return list
+end
+
+local function aetheryteName(a)
+    local ok, n = pcall(function()
+        local s = a.AetheryteData.Value.PlaceName.Value.Name
+        local okT, t = pcall(function() return s:ExtractText() end)
+        if okT and t then return t end
+        return tostring(s)
+    end)
+    return ok and n or ("#" .. tostring(a.AetheryteId))
+end
+
+local bestName = nil
+for _, a in ipairs(aetherytes()) do
     if a.TerritoryId == target.zone and a.SubIndex == 0 then
-        local ok, pos = pcall(function() return Instances.Telepo:GetAetherytePosition(a.AetheryteId) end)
-        if ok and pos then
-            local t = TELEPORT_TIME + dist(pos.X, pos.Z, target.x, target.z) / speed
-            if t < bestTime then bestTime, bestAeth = t, a end
+        local name = aetheryteName(a)
+        if AETH_BLACKLIST[name:lower()] then
+            log("skipping blacklisted aetheryte " .. name)
+        else
+            local ok, pos = pcall(function() return Instances.Telepo:GetAetherytePosition(a.AetheryteId) end)
+            if ok and pos then
+                local t = TELEPORT_TIME + dist(pos.X, pos.Z, target.x, target.z) / speed
+                if t < bestTime then bestTime, bestAeth, bestName = t, a, name end
+            end
         end
     end
 end
-log(string.format("direct %.0fs, best %.0fs via %s", d / speed, bestTime, bestAeth and "teleport" or "direct"))
+log(string.format("direct %.0fs, best %.0fs via %s", d / speed, bestTime, bestAeth and ("teleport to " .. bestName) or "direct"))
 
 if bestAeth then
     local tpStart = now()

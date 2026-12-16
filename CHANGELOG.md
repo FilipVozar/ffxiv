@@ -2,6 +2,11 @@
 
 ## HuntFlag
 
+### 1.3.0
+- New setting `AetheryteBlacklist`: aetherytes never to teleport to, separated by `;` (default: The Macarenses Angle, whose exit from the city takes longer than flying from the next aetheryte).
+- Debug output names the aetheryte chosen for an in-zone teleport.
+- Fixed: emptying a text setting in SND fell back to its default instead of meaning "none".
+
 ### 1.2.0
 - Re-announcements are now recognised for as long as the run is still travelling or fighting (previously only for 2 minutes after the first announcement).
 - A re-announced flag near the mark you're fighting is ignored, even if the mob was pulled away from the original flag.
