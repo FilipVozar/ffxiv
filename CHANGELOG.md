@@ -2,6 +2,12 @@
 
 ## HuntFlag
 
+### 1.2.0
+- Re-announcements are now recognised for as long as the run is still travelling or fighting (previously only for 2 minutes after the first announcement).
+- A re-announced flag near the mark you're fighting is ignored, even if the mob was pulled away from the original flag.
+- Next flag announced mid-fight: the current fight continues with BossMod on until the mark dies. The new run waits for the kill, then carries on as usual (same zone: straight there; other zone: waits for your teleport plugin).
+- The fight is tracked even with AutoBossMod off.
+
 ### 1.1.0
 - Settings moved to SND macro configs, so they're editable in the SND settings panel and survive GitHub updates.
 - Version number printed in the debug output.

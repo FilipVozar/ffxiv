@@ -1,7 +1,7 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.1.0
+version: 1.2.0
 description: >-
   Hunt-train flag mover for A-rank trains. Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
@@ -250,12 +250,13 @@ local STUCK_GRACE   = cfg("StuckGrace", 1.0)
 
 local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.1.0"
+local VERSION       = "1.2.0"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"
 local DIR = os.getenv("TEMP") or os.getenv("TMP") or "."
-local STATE_FILE = DIR .. "/snd_hunt_lastflag.txt"
+local STATE_FILE = DIR .. "/snd_hunt_lastflag.txt"   -- current flag + heartbeat while a run works on it
+local FIGHT_FILE = DIR .. "/snd_hunt_fight.txt"      -- position of the mark being fought + heartbeat
 local LEARN_FILE = DIR .. "/snd_hunt_learned.txt"
 -- .NET types must have their assembly loaded before import_type can find them.
 -- Stopwatch, List<T> and Vector3 all live in System.Private.CoreLib.
@@ -335,8 +336,22 @@ local function saveLearned()
 end
 
 -- ----------------------- 0. flag + duplicate check -----------------------
+-- Runs coordinate through two small files:
+--  * STATE_FILE: the flag the active run is working on. The run refreshes it every
+--    couple of seconds (travel and fight), so re-announcements are recognised for
+--    as long as that run is busy, plus DuplicateMemory seconds after.
+--  * FIGHT_FILE: while fighting, the mark's current position, refreshed every second.
+--    A re-announced flag near the mark is the same mob, even if it was pulled away.
 local target = getFlag()
 if not target then yield("/echo [Hunt] No flag set.") return end
+
+local function readFight()
+    local f = readNums(FIGHT_FILE)
+    if f and #f == 4 and f[1] ~= 0 and os.time() - f[4] <= 3 then
+        return { zone = f[1], x = f[2], z = f[3] }
+    end
+    return nil
+end
 
 local last = readNums(STATE_FILE)
 if last and #last == 4 and os.time() - last[4] < MEMORY
@@ -344,17 +359,49 @@ if last and #last == 4 and os.time() - last[4] < MEMORY
     log("same flag as before, ignoring")
     return
 end
-writeNums(STATE_FILE, target.zone, target.x, target.z, os.time())
-if AUTO_BOSSMOD then
-    for _, cmd in ipairs(BOSSMOD_OFF) do yield(cmd) end   -- never fight trash on the way
+local fighting = readFight()
+if fighting and fighting.zone == target.zone
+   and dist(target.x, target.z, fighting.x, fighting.z) < TARGET_RADIUS then
+    log("flag is the mark being fought, ignoring")
+    return
 end
+writeNums(STATE_FILE, target.zone, target.x, target.z, os.time())
 log("HuntFlag " .. VERSION .. ", timer: " .. (now == os.clock and "os.clock" or "Stopwatch"))
+
+-- This run owns the current flag if it's (near) our flag, or near the mark we're fighting.
+local fightPos = nil                                     -- set while fighting
+local function owns(f)
+    if sameFlag(f, target) then return true end
+    return f ~= nil and fightPos ~= nil and f.zone == target.zone
+       and dist(f.x, f.z, fightPos.x, fightPos.z) < TARGET_RADIUS
+end
+
+local lastTouch = os.time()
+local function touch()
+    if os.time() - lastTouch >= 2 then
+        lastTouch = os.time()
+        writeNums(STATE_FILE, target.zone, target.x, target.z, lastTouch)
+    end
+end
 
 -- a different flag was set after this run started: a newer run owns it, so this one stops
 local function superseded()
-    if sameFlag(getFlag(), target) then return false end
+    if owns(getFlag()) then touch() return false end
     log("flag changed, stopping this run")
     return true
+end
+
+-- Next flag announced during a fight: let that fight finish (its run turns BossMod off
+-- when the mark dies), then carry on as usual.
+if fighting then
+    log("fight in progress, starting after the kill")
+    while readFight() do
+        if superseded() then return end
+        yield("/wait 0.25")
+    end
+end
+if AUTO_BOSSMOD then
+    for _, cmd in ipairs(BOSSMOD_OFF) do yield(cmd) end   -- never fight trash on the way
 end
 
 -- ----------------------- targeting -----------------------
@@ -415,31 +462,49 @@ local function bossmod(on)
     for _, cmd in ipairs(on and BOSSMOD_ON or BOSSMOD_OFF) do yield(cmd) end
 end
 
-local function markAlive(id)
-    local ok, alive = pcall(function()
+-- current position of the mark with this EntityId, or nil if it's dead or gone
+local function markPos(id)
+    local ok, pos = pcall(function()
         for idx = 0, Svc.Objects.Length - 1 do
             local e = Entity[idx]
-            if e and e.EntityId == id then return e.CurrentHp > 0 end
+            if e and e.EntityId == id then
+                if e.CurrentHp <= 0 then return nil end
+                local p = e.Position
+                return { x = p.X, z = p.Z }
+            end
         end
-        return false                                    -- despawned
+        return nil                                      -- despawned
     end)
-    return ok and alive
+    if ok then return pos end
+    return nil
 end
 
--- BossMod on, wait for the kill (or a new flag / zone change / timeout), BossMod off
+-- Fight: BossMod on, follow the mark until it dies (or zone change / timeout), BossMod off.
+-- A new flag during the fight doesn't end it: the newer run waits for this kill.
 local function fight(id)
-    if not AUTO_BOSSMOD or not id then return end
+    if not id then return end
     bossmod(true)
-    log("BossMod on")
-    local start, why = now(), "timeout"
+    if AUTO_BOSSMOD then log("BossMod on") end
+    local start, why, nextFlag, beat = now(), "timeout", false, 0
     while now() - start < FIGHT_TIMEOUT do
         yield("/wait 0.25")
         if Svc.ClientState.TerritoryType ~= target.zone then why = "left the zone" break end
-        if not sameFlag(getFlag(), target) then why = "new flag" break end
-        if not markAlive(id) then why = "mark dead" break end
+        local pos = markPos(id)
+        if not pos then why = "mark dead" break end
+        fightPos = pos
+        if os.time() - beat >= 1 then
+            beat = os.time()
+            writeNums(FIGHT_FILE, target.zone, pos.x, pos.z, beat)
+        end
+        if not nextFlag then
+            if owns(getFlag()) then touch()
+            else nextFlag = true; log("next flag announced, finishing this fight first") end
+        end
     end
+    writeNums(FIGHT_FILE, 0, 0, 0, 0)
+    fightPos = nil
     bossmod(false)
-    log("BossMod off (" .. why .. ")")
+    log((AUTO_BOSSMOD and "BossMod off" or "fight over") .. " (" .. why .. ")")
 end
 
 -- After the final movement command: keep working on the target until it sticks,
