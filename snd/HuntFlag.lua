@@ -1,0 +1,740 @@
+--[=====[
+[[SND Metadata]]
+author: Filip Vozar
+version: 1.1.0
+description: >-
+  Hunt-train flag mover for A-rank trains. Waits until you're on the flag's map,
+  then gets there as fast as possible (fly directly, or teleport to a closer
+  aetheryte on the same map first), targets the A rank at the flag, and turns
+  BossMod on for the fight and off afterwards. Ignores repeated announcements
+  of the same flag. Cross-zone travel is left to other plugins.
+  https://github.com/FilipVozar/ffxiv
+plugin_dependencies:
+- vnavmesh
+configs:
+  Debug:
+    default: true
+    type: bool
+    section: General
+    description: Print decisions and timings in chat.
+  DuplicateLeeway:
+    default: 30
+    type: int
+    min: 0
+    max: 200
+    section: Flags
+    description: Yalms. A new flag this close to the previous one counts as the same flag (re-announcements).
+  DuplicateMemory:
+    default: 120
+    type: int
+    min: 0
+    max: 1800
+    section: Flags
+    description: Seconds. Forget the previous flag after this long.
+  Learn:
+    default: true
+    type: bool
+    section: Route choice
+    description: Learn your real teleport time and flying speed from your own trips.
+  FlySpeed:
+    default: 13.0
+    type: float
+    min: 1.0
+    max: 40.0
+    section: Route choice
+    description: Starting estimate of effective flying speed (yalms/s), used until learned.
+  TeleportTime:
+    default: 12.0
+    type: float
+    min: 1.0
+    max: 60.0
+    section: Route choice
+    description: Starting estimate of a teleport (cast + loading + navmesh ready, seconds), used until learned.
+  RideSpeed:
+    default: 9.0
+    type: float
+    min: 1.0
+    max: 30.0
+    section: Route choice
+    description: Ground mount speed (yalms/s) in zones where you can't fly.
+  AutoTarget:
+    default: true
+    type: bool
+    section: Targeting
+    description: Target the hunt mark at the flag automatically.
+  TargetRank:
+    default: A
+    choices: [A, S, B, Any]
+    is_choice: true
+    section: Targeting
+    description: Which hunt rank to target.
+  TargetRadius:
+    default: 60
+    type: int
+    min: 5
+    max: 300
+    section: Targeting
+    description: Yalms. The mark must be this close to the flag.
+  TargetConfirm:
+    default: 45
+    type: int
+    min: 5
+    max: 200
+    section: Targeting
+    description: Yalms. Targeting counts as done once the target sticks within this range.
+  TargetWait:
+    default: 5
+    type: int
+    min: 0
+    max: 60
+    section: Targeting
+    description: Seconds to keep trying to target after arriving.
+  AutoBossMod:
+    default: true
+    type: bool
+    section: BossMod
+    description: Turn BossMod presets on at the mark and off when it dies (and at the start of every new flag).
+  BossModOn:
+    default: /vbm ar activate VBM AI; /vbm ar activate VBM Default
+    section: BossMod
+    description: Commands to turn BossMod on, separated by semicolons.
+  BossModOff:
+    default: /vbm ar deactivate VBM AI; /vbm ar deactivate VBM Default
+    section: BossMod
+    description: Commands to turn BossMod off, separated by semicolons.
+  FightTimeout:
+    default: 600
+    type: int
+    min: 30
+    max: 3600
+    section: BossMod
+    description: Seconds. Stop waiting for the kill (and turn BossMod off) after this.
+  Mount:
+    default: Mount Roulette
+    section: Movement
+    description: Mount Roulette, or the exact name of a mount.
+  WalkOnly:
+    default: 40
+    type: int
+    min: 0
+    max: 200
+    section: Movement
+    description: Yalms. Closer than this, walk instead of mounting.
+  NavRange:
+    default: 800
+    type: int
+    min: 0
+    max: 3000
+    section: Movement
+    description: Yalms. Within this distance vnavmesh always plans the route. Further away, fly a terrain-following straight line first.
+  Clearance:
+    default: 20
+    type: int
+    min: 0
+    max: 200
+    section: Movement
+    description: Yalms above walkable ground on straight-line flights.
+  ClimbRetry:
+    default: 40
+    type: int
+    min: 5
+    max: 200
+    section: Movement
+    description: Yalms to climb when stuck on a straight-line flight (the rest of the route is raised by the same amount).
+  MaxRetries:
+    default: 2
+    type: int
+    min: 0
+    max: 10
+    section: Movement
+    description: Stuck retries before handing over to vnavmesh pathfinding.
+  PlanLead:
+    default: 3.0
+    type: float
+    min: 0.0
+    max: 10.0
+    section: Advanced
+    description: Seconds. At hand-over, plan from where you'll be this far ahead so the new path starts in front of you.
+  ClimbSlope:
+    default: 1.0
+    type: float
+    min: 0.1
+    max: 5.0
+    section: Advanced
+    description: Max climb on straight-line flights (yalms up per yalm forward; 1.0 = 45 degrees).
+  DescentSlope:
+    default: 0.3
+    type: float
+    min: 0.0
+    max: 5.0
+    section: Advanced
+    description: Max descent after a rise (yalms down per yalm forward).
+  StuckWindow:
+    default: 0.6
+    type: float
+    min: 0.2
+    max: 5.0
+    section: Advanced
+    description: Seconds of movement history used for stuck detection.
+  StuckRatio:
+    default: 0.35
+    type: float
+    min: 0.05
+    max: 1.0
+    section: Advanced
+    description: Stuck if progress toward the flag is below this fraction of flying speed.
+  StuckGrace:
+    default: 1.0
+    type: float
+    min: 0.0
+    max: 5.0
+    section: Advanced
+    description: Seconds ignored by stuck detection after starting a path or turning (acceleration).
+[[End Metadata]]
+--]=====]
+
+-- Settings are edited in SND's macro settings panel and survive updates from GitHub.
+-- Each read falls back to the default here if the config is missing or unreadable.
+local function cfg(name, default)
+    local ok, v = pcall(function()
+        if type(default) == "boolean" then return Config.GetBool(name, default)
+        elseif type(default) == "number" then return Config.GetFloat(name, default)
+        else return Config.GetString(name, default) end
+    end)
+    if ok and v ~= nil and v ~= "" then return v end
+    return default
+end
+
+local function commandList(s)
+    local t = {}
+    for part in tostring(s):gmatch("[^;]+") do
+        local c = part:match("^%s*(.-)%s*$")
+        if c ~= "" then t[#t + 1] = c end
+    end
+    return t
+end
+
+local DEBUG         = cfg("Debug", true)
+
+local LEEWAY        = cfg("DuplicateLeeway", 30)
+local MEMORY        = cfg("DuplicateMemory", 120)
+
+local LEARN         = cfg("Learn", true)
+local FLY_SPEED     = cfg("FlySpeed", 13)
+local TELEPORT_TIME = cfg("TeleportTime", 12)
+local RIDE_SPEED    = cfg("RideSpeed", 9)
+
+local AUTO_TARGET   = cfg("AutoTarget", true)
+local TARGET_RANK   = ({ B = 1, A = 2, S = 3 })[cfg("TargetRank", "A")]  -- nil = any hunt mark
+local TARGET_RADIUS = cfg("TargetRadius", 60)
+local TARGET_WAIT   = cfg("TargetWait", 5)
+local TARGET_CONFIRM= cfg("TargetConfirm", 45)
+
+local AUTO_BOSSMOD  = cfg("AutoBossMod", true)
+local BOSSMOD_ON    = commandList(cfg("BossModOn", "/vbm ar activate VBM AI; /vbm ar activate VBM Default"))
+local BOSSMOD_OFF   = commandList(cfg("BossModOff", "/vbm ar deactivate VBM AI; /vbm ar deactivate VBM Default"))
+local FIGHT_TIMEOUT = cfg("FightTimeout", 600)
+
+local MOUNT         = cfg("Mount", "Mount Roulette")
+local WALK_ONLY     = cfg("WalkOnly", 40)
+local NAV_RANGE     = cfg("NavRange", 800)
+local CLEARANCE     = cfg("Clearance", 20)
+local CLIMB_RETRY   = cfg("ClimbRetry", 40)
+local MAX_RETRIES   = cfg("MaxRetries", 2)
+local PLAN_LEAD     = cfg("PlanLead", 3)
+local CLIMB_SLOPE   = cfg("ClimbSlope", 1.0)
+local DESCENT_SLOPE = cfg("DescentSlope", 0.3)
+local STUCK_WINDOW  = cfg("StuckWindow", 0.6)
+local STUCK_RATIO   = cfg("StuckRatio", 0.35)
+local STUCK_GRACE   = cfg("StuckGrace", 1.0)
+
+local PROFILE_STEP  = 10     -- yalms between ground-height samples
+local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
+local VERSION       = "1.1.0"
+
+local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
+local POLL = "/wait 0.1"
+local DIR = os.getenv("TEMP") or os.getenv("TMP") or "."
+local STATE_FILE = DIR .. "/snd_hunt_lastflag.txt"
+local LEARN_FILE = DIR .. "/snd_hunt_learned.txt"
+-- .NET types must have their assembly loaded before import_type can find them.
+-- Stopwatch, List<T> and Vector3 all live in System.Private.CoreLib.
+local function importType(name)
+    local ok, t = pcall(function()
+        pcall(luanet.load_assembly, "System.Private.CoreLib")
+        return luanet.import_type(name)
+    end)
+    if ok then return t end
+    return nil
+end
+
+-- Vector3 constructor: newer SND versions don't define it globally
+if Vector3 == nil then
+    Vector3 = importType("System.Numerics.Vector3")
+    if Vector3 == nil and import then pcall(import, "System.Numerics") end
+end
+
+-- wall clock in seconds: .NET Stopwatch if available, otherwise os.clock
+local now = os.clock
+do
+    local SW = importType("System.Diagnostics.Stopwatch")
+    local ok, sw = pcall(function() return SW.StartNew() end)
+    if SW and ok and sw then now = function() return sw.Elapsed.TotalSeconds end end
+end
+
+-- ----------------------- helpers -----------------------
+local function log(msg) if DEBUG then yield("/echo [Hunt] " .. msg) end end
+
+local function dist(ax, az, bx, bz) return math.sqrt((ax - bx)^2 + (az - bz)^2) end
+
+local function readNums(path)
+    local f = io.open(path, "r")
+    if not f then return nil end
+    local t = {}
+    for n in f:read("*a"):gmatch("%-?[%d%.]+") do t[#t + 1] = tonumber(n) end
+    f:close()
+    return t
+end
+
+local function writeNums(path, ...)
+    local f = io.open(path, "w")
+    if not f then return end
+    local parts = {}
+    for i, v in ipairs({...}) do parts[i] = string.format("%.3f", v) end
+    f:write(table.concat(parts, " "))
+    f:close()
+end
+
+local function getFlag()
+    if not Instances.Map.IsFlagMarkerSet then return nil end
+    local f = Instances.Map.Flag
+    return { zone = f.TerritoryId, x = f.XFloat, z = f.YFloat }
+end
+
+local function sameFlag(a, b)
+    return a ~= nil and b ~= nil and a.zone == b.zone and dist(a.x, a.z, b.x, b.z) < LEEWAY
+end
+
+-- wait for any queued vnavmesh pathfind to finish, so new commands aren't rejected or overwritten
+local function waitNoPathfind()
+    for _ = 1, 50 do
+        if not IPC.vnavmesh.PathfindInProgress() then return end
+        yield(POLL)
+    end
+end
+
+-- ----------------------- learned timings -----------------------
+local teleN, flyN = 0, 0
+if LEARN then
+    local l = readNums(LEARN_FILE)
+    if l and #l == 4 then TELEPORT_TIME, teleN, FLY_SPEED, flyN = l[1], l[2], l[3], l[4] end
+end
+local function blend(avg, n, sample) return avg + (sample - avg) / math.min(n + 1, 10) end
+local function saveLearned()
+    if LEARN then writeNums(LEARN_FILE, TELEPORT_TIME, teleN, FLY_SPEED, flyN) end
+end
+
+-- ----------------------- 0. flag + duplicate check -----------------------
+local target = getFlag()
+if not target then yield("/echo [Hunt] No flag set.") return end
+
+local last = readNums(STATE_FILE)
+if last and #last == 4 and os.time() - last[4] < MEMORY
+   and sameFlag(target, { zone = last[1], x = last[2], z = last[3] }) then
+    log("same flag as before, ignoring")
+    return
+end
+writeNums(STATE_FILE, target.zone, target.x, target.z, os.time())
+if AUTO_BOSSMOD then
+    for _, cmd in ipairs(BOSSMOD_OFF) do yield(cmd) end   -- never fight trash on the way
+end
+log("HuntFlag " .. VERSION .. ", timer: " .. (now == os.clock and "os.clock" or "Stopwatch"))
+
+-- a different flag was set after this run started: a newer run owns it, so this one stops
+local function superseded()
+    if sameFlag(getFlag(), target) then return false end
+    log("flag changed, stopping this run")
+    return true
+end
+
+-- ----------------------- targeting -----------------------
+-- Finds the hunt mark nearest the flag: a BattleNpc that is a NotoriousMonster of
+-- TARGET_RANK, alive, hostile, targetable, within TARGET_RADIUS of the flag.
+-- Anything else (players, other mobs, other ranks, a mark elsewhere) is ignored.
+local function findMark()
+    local best, bestD = nil, TARGET_RADIUS
+    for idx = 0, Svc.Objects.Length - 1 do
+        local e = Entity[idx]
+        if e and string.find(tostring(e.Type), "BattleNpc", 1, true) then
+            local pos = e.Position
+            local dd = dist(pos.X, pos.Z, target.x, target.z)
+            if dd < bestD and e.CurrentHp > 0 and e.IsTargetable and e.IsHostile then
+                local rank = e.HuntRank
+                if rank > 0 and (TARGET_RANK == nil or rank == TARGET_RANK) then best, bestD = e, dd end
+            end
+        end
+    end
+    return best, bestD
+end
+
+-- Targeting state. The game can drop a target that was set from far away, so we
+-- keep re-applying it until it has stuck while we're within TARGET_CONFIRM yalms.
+local tgt = { done = not AUTO_TARGET, broken = false, lastSetId = nil, clears = 0 }
+local function targetStep(arrived)
+    if tgt.done or tgt.broken then return end
+    local ok, err = pcall(function()
+        local mark, fromFlag = findMark()
+        if not mark then return end
+        local id, range = mark.EntityId, mark.DistanceTo
+        local cur = Entity.Target
+        if cur and cur.EntityId == id then
+            if range <= TARGET_CONFIRM or arrived then
+                tgt.done, tgt.id = true, id
+                log(string.format("target confirmed: %s (rank %d) at %.0fy", mark.Name, mark.HuntRank, range))
+            end
+            return
+        end
+        if tgt.lastSetId == id then
+            tgt.clears = tgt.clears + 1
+            if tgt.clears <= 3 then log(string.format("target didn't stick at %.0fy, setting again", range)) end
+        else
+            log(string.format("targeting %s (rank %d, %.0fy from flag, %.0fy from you)", mark.Name, mark.HuntRank, fromFlag, range))
+        end
+        mark:SetAsTarget()
+        tgt.lastSetId = id
+    end)
+    if not ok then
+        tgt.broken = true
+        log("targeting failed, disabled for this run: " .. tostring(err))
+    end
+end
+
+-- ----------------------- BossMod -----------------------
+local function bossmod(on)
+    if not AUTO_BOSSMOD then return end
+    for _, cmd in ipairs(on and BOSSMOD_ON or BOSSMOD_OFF) do yield(cmd) end
+end
+
+local function markAlive(id)
+    local ok, alive = pcall(function()
+        for idx = 0, Svc.Objects.Length - 1 do
+            local e = Entity[idx]
+            if e and e.EntityId == id then return e.CurrentHp > 0 end
+        end
+        return false                                    -- despawned
+    end)
+    return ok and alive
+end
+
+-- BossMod on, wait for the kill (or a new flag / zone change / timeout), BossMod off
+local function fight(id)
+    if not AUTO_BOSSMOD or not id then return end
+    bossmod(true)
+    log("BossMod on")
+    local start, why = now(), "timeout"
+    while now() - start < FIGHT_TIMEOUT do
+        yield("/wait 0.25")
+        if Svc.ClientState.TerritoryType ~= target.zone then why = "left the zone" break end
+        if not sameFlag(getFlag(), target) then why = "new flag" break end
+        if not markAlive(id) then why = "mark dead" break end
+    end
+    bossmod(false)
+    log("BossMod off (" .. why .. ")")
+end
+
+-- After the final movement command: keep working on the target until it sticks,
+-- learn flying speed on arrival, then keep trying TARGET_WAIT more seconds if needed.
+local function finish(flightStart, d0)
+    local arrivedAt = nil
+    yield(POLL)
+    for i = 0, 3000 do                                   -- up to ~5 min
+        if superseded() then return end
+        if i % 2 == 0 then targetStep(arrivedAt ~= nil) end
+        if not arrivedAt and not IPC.vnavmesh.IsRunning() and not IPC.vnavmesh.PathfindInProgress() then
+            arrivedAt = now()
+            local q = Entity.Player.Position
+            local secs = flightStart and (arrivedAt - flightStart) or 0
+            if LEARN and flightStart and dist(q.X, q.Z, target.x, target.z) < 15 and secs > 3 then
+                local s = d0 / secs
+                FLY_SPEED, flyN = blend(FLY_SPEED, flyN, s), flyN + 1
+                saveLearned()
+                log(string.format("flew %.0fy in %.1fs = %.1f y/s (avg %.1f)", d0, secs, s, FLY_SPEED))
+            end
+        end
+        if arrivedAt and (tgt.done or tgt.broken or now() - arrivedAt > TARGET_WAIT) then
+            if tgt.done then
+                fight(tgt.id)
+            elseif not tgt.broken then
+                log(tgt.lastSetId and "target never stuck" or "no hunt mark found near the flag")
+            end
+            return
+        end
+        yield(POLL)
+    end
+end
+
+-- ----------------------- 1. wait until on the flag's map -----------------------
+while Svc.ClientState.TerritoryType ~= target.zone
+      or Svc.Condition[BetweenAreas] or not Player.Available do
+    if superseded() then return end
+    yield(POLL)
+end
+
+-- ----------------------- 2. navmesh loaded -----------------------
+while not IPC.vnavmesh.IsReady() do
+    if superseded() then return end
+    yield(POLL)
+end
+
+-- ----------------------- 3. in combat: run on foot until it drops -----------------------
+if Svc.Condition[InCombat] then
+    log("in combat, running on foot")
+    waitNoPathfind()
+    yield("/vnav moveflag")
+    while Svc.Condition[InCombat] do
+        if superseded() then return end
+        yield(POLL)
+    end
+    waitNoPathfind()
+    IPC.vnavmesh.Stop()
+end
+
+local p = Entity.Player.Position
+local d = dist(p.X, p.Z, target.x, target.z)
+
+-- ----------------------- short hop: just walk -----------------------
+if d < WALK_ONLY then
+    log(string.format("%.0fy away, walking", d))
+    waitNoPathfind()
+    yield("/vnav moveflag")
+    finish(nil, 0)
+    return
+end
+
+-- ----------------------- 4. fly from here, or teleport within this map first? -----------------------
+local speed = Player.CanFly and FLY_SPEED or RIDE_SPEED
+local bestTime, bestAeth = d / speed, nil
+for _, a in ipairs(Svc.AetheryteList) do
+    if a.TerritoryId == target.zone and a.SubIndex == 0 then
+        local ok, pos = pcall(function() return Instances.Telepo:GetAetherytePosition(a.AetheryteId) end)
+        if ok and pos then
+            local t = TELEPORT_TIME + dist(pos.X, pos.Z, target.x, target.z) / speed
+            if t < bestTime then bestTime, bestAeth = t, a end
+        end
+    end
+end
+log(string.format("direct %.0fs, best %.0fs via %s", d / speed, bestTime, bestAeth and "teleport" or "direct"))
+
+if bestAeth then
+    local tpStart = now()
+    pcall(function() Actions.Teleport(bestAeth.AetheryteId) end)
+    local cast = false
+    for _ = 1, 10 do
+        if Svc.Condition[Casting] then cast = true break end
+        yield(POLL)
+    end
+    if cast then
+        while Svc.Condition[Casting] do yield(POLL) end
+        local loading = false
+        for _ = 1, 20 do
+            if Svc.Condition[BetweenAreas] then loading = true break end
+            yield(POLL)
+        end
+        while Svc.Condition[BetweenAreas] or not Player.Available do yield(POLL) end
+        while not IPC.vnavmesh.IsReady() do yield(POLL) end
+        if loading then
+            local s = now() - tpStart
+            TELEPORT_TIME, teleN = blend(TELEPORT_TIME, teleN, s), teleN + 1
+            saveLearned()
+            log(string.format("teleport took %.1fs (avg %.1fs)", s, TELEPORT_TIME))
+        else
+            log("teleport cast interrupted, flying from here")
+        end
+    else
+        log("teleport didn't start, flying from here")
+    end
+    if superseded() then return end
+end
+
+-- ----------------------- 5. mount -----------------------
+local function mount()
+    if Svc.Condition[Mounted] then return true end
+    for i = 0, 29 do
+        if Svc.Condition[Mounted] then return true end
+        if (i == 0 or i == 12) and not Svc.Condition[Casting] then  -- retry once if the first press was eaten
+            if MOUNT == "Mount Roulette" then yield('/gaction "Mount Roulette"')
+            else yield('/mount "' .. MOUNT .. '"') end
+        end
+        yield(POLL)
+    end
+    return Svc.Condition[Mounted]
+end
+local mounted = mount()
+
+-- ----------------------- 6. go -----------------------
+waitNoPathfind()
+p = Entity.Player.Position
+d = dist(p.X, p.Z, target.x, target.z)
+
+if not (mounted and Player.CanFly) then
+    log(mounted and "can't fly here, riding" or "couldn't mount, running")
+    yield("/vnav moveflag")
+    finish(nil, 0)
+    return
+end
+
+local flightStart = now()
+local d0 = d
+
+if d <= NAV_RANGE then
+    log(string.format("%.0fy, vnav plans the whole flight", d))
+    yield("/vnav flyflag")
+else
+    -- long flight: fly a straight line now, let vnav plan only the last stretch
+    local ListV3 = importType("System.Collections.Generic.List`1[System.Numerics.Vector3]")
+    local okList, wp = pcall(function() return ListV3() end)
+    local okVec = Vector3 ~= nil and pcall(function() return Vector3(0, 0, 0) end)
+    if not ListV3 or not okList or not wp or not okVec then
+        log("couldn't build a waypoint list, falling back to vnav")
+        yield("/vnav flyflag")
+    else
+        local dx, dz = (target.x - p.X) / d, (target.z - p.Z) / d
+        local endS = d - 50                                   -- straight line ends 50y short of the flag
+
+        -- Altitude profile that follows the terrain instead of climbing over the
+        -- highest point right away. Ground height every PROFILE_STEP yalms, then:
+        --  * backward pass: start climbing CLIMB_SLOPE early enough to clear each rise
+        --  * forward pass:  after a rise, descend no steeper than DESCENT_SLOPE
+        -- Walls and buildings aren't in the navmesh; stuck detection handles those.
+        local STEP = PROFILE_STEP
+        local n = math.max(1, math.floor(endS / STEP))
+        local alt = {}
+        for i = 0, n do
+            local s = i * STEP
+            local g = IPC.vnavmesh.PointOnFloor(Vector3(p.X + dx * s, 2048, p.Z + dz * s), true, 8)
+            alt[i] = (g and g.Y or -1e9) + CLEARANCE
+        end
+        alt[0] = math.max(alt[0], p.Y)
+        for i = n - 1, 0, -1 do alt[i] = math.max(alt[i], alt[i + 1] - CLIMB_SLOPE * STEP) end
+        for i = 1, n do alt[i] = math.max(alt[i], alt[i - 1] - DESCENT_SLOPE * STEP) end
+
+        local extra = 0                                       -- added after each stuck retry
+        local function altAt(s)
+            local i = math.max(0, math.min(n, math.floor(s / STEP + 0.5)))
+            return alt[i] + extra
+        end
+        local function along(x, z) return (x - p.X) * dx + (z - p.Z) * dz end
+
+        -- waypoints every WAYPOINT_EVERY yalms along the profile, from just ahead of us to the end
+        local function sendPath(q, climbUpFirst)
+            local list = ListV3()
+            local s0 = along(q.X, q.Z)
+            if climbUpFirst then list:Add(Vector3(q.X, math.max(q.Y + CLIMB_RETRY, altAt(s0)), q.Z)) end
+            local s = s0 + 30
+            while s < endS do
+                list:Add(Vector3(p.X + dx * s, altAt(s), p.Z + dz * s))
+                s = s + WAYPOINT_EVERY
+            end
+            list:Add(Vector3(p.X + dx * endS, altAt(endS), p.Z + dz * endS))
+            IPC.vnavmesh.MoveTo(list, true)
+        end
+
+        sendPath(p, false)
+        local peak = -1e9
+        for i = 0, n do peak = math.max(peak, alt[i]) end
+        log(string.format("%.0fy, terrain-following flight (start Y=%.0f, peak Y=%.0f)", d, p.Y, peak))
+
+        -- Stuck detection over a short sliding window:
+        --  * below the profile (climbing): stuck if we're barely moving at all
+        --  * on the profile: stuck if progress toward the flag < STUCK_RATIO of flying speed
+        -- On stuck: climb CLIMB_RETRY right here, raise the rest of the profile by the
+        -- same amount, and continue. After MAX_RETRIES, hand over to vnav pathfinding.
+        local hist, retries, climbing, gaveUp = {}, 0, false, false
+        local graceUntil = now() + STUCK_GRACE
+        while true do
+            yield(POLL)
+            if superseded() then return end
+            local t, q = now(), Entity.Player.Position
+            local r = dist(q.X, q.Z, target.x, target.z)
+            if r <= NAV_RANGE or not IPC.vnavmesh.IsRunning() then break end
+            local nowClimbing = q.Y < altAt(along(q.X, q.Z)) - 8
+            if nowClimbing ~= climbing then                  -- switching between climbing and cruising:
+                climbing, hist = nowClimbing, {}              -- restart the window and allow for the turn
+                graceUntil = math.max(graceUntil, t + STUCK_GRACE)
+            end
+
+            hist[#hist + 1] = { t = t, x = q.X, y = q.Y, z = q.Z, r = r }
+            while #hist > 1 and t - hist[1].t > STUCK_WINDOW do table.remove(hist, 1) end
+            local o = hist[1]
+            if t >= graceUntil and t - o.t >= STUCK_WINDOW * 0.8 then
+                local span = t - o.t
+                local stuck
+                if climbing then
+                    local moved = math.sqrt((q.X - o.x)^2 + (q.Y - o.y)^2 + (q.Z - o.z)^2)
+                    stuck = moved < 1.5 * span
+                else
+                    stuck = (o.r - r) < STUCK_RATIO * FLY_SPEED * span
+                end
+                if stuck then
+                    if retries >= MAX_RETRIES then
+                        log("still stuck, handing over to vnav")
+                        gaveUp = true
+                        break
+                    end
+                    retries = retries + 1
+                    extra = extra + CLIMB_RETRY
+                    log(string.format("stuck at Y=%.0f, climbing %dy and raising the route (%d/%d)", q.Y, CLIMB_RETRY, retries, MAX_RETRIES))
+                    sendPath(q, true)
+                    hist, graceUntil = {}, now() + STUCK_GRACE
+                end
+            end
+        end
+
+        -- Hand-over to vnavmesh. Plan from a point PLAN_LEAD seconds ahead on our line,
+        -- keep flying straight while it plans, then switch to the finished path.
+        -- If anything about that fails, fall back to plain /vnav flyflag.
+        local q = Entity.Player.Position
+        local speed = FLY_SPEED * 1.4                      -- effective -> rough raw speed
+        if #hist >= 2 then
+            local o, n = hist[1], hist[#hist]
+            if n.t > o.t then speed = math.max(5, dist(o.x, o.z, n.x, n.z) / (n.t - o.t)) end
+        end
+        local rq = dist(q.X, q.Z, target.x, target.z)
+        local lead = gaveUp and 0 or math.min(speed * PLAN_LEAD, math.max(0, rq - 50))
+        local hx, hz = (target.x - q.X) / math.max(rq, 1), (target.z - q.Z) / math.max(rq, 1)
+        local from = Vector3(q.X + hx * lead, q.Y, q.Z + hz * lead)
+        local floor = IPC.vnavmesh.PointOnFloor(Vector3(target.x, 1024, target.z), true, 5)
+
+        local switched = false
+        local okT, task = false, nil
+        if floor then
+            okT, task = pcall(function() return IPC.vnavmesh.Pathfind(from, floor, true) end)
+        end
+        if okT and task then
+            local t0 = now()
+            for _ = 1, 150 do                                -- up to ~15 s
+                if superseded() then return end
+                local okC, done = pcall(function() return task.IsCompleted end)
+                if not okC then break end
+                if done then
+                    local okR, path = pcall(function() return task.Result end)
+                    if okR and path and path.Count > 0 then
+                        IPC.vnavmesh.MoveTo(path, true)
+                        switched = true
+                        log(string.format("vnav path ready in %.1fs (planned %.0fy ahead)", now() - t0, lead))
+                    end
+                    break
+                end
+                yield(POLL)
+            end
+        end
+        if not switched then
+            log("planned hand-over failed, using /vnav flyflag")
+            waitNoPathfind()
+            yield("/vnav flyflag")
+        end
+    end
+end
+
+-- ----------------------- 7. target the mark + learn flying speed -----------------------
+finish(flightStart, d0)

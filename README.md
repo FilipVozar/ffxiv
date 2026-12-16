@@ -1,0 +1,66 @@
+# ffxiv
+
+FINAL FANTASY XIV tools and macros.
+
+## HuntFlag (SND macro)
+
+[`snd/HuntFlag.lua`](snd/HuntFlag.lua) is a [Something Need Doing](https://github.com/Jaksuhn/SomethingNeedDoing) Lua macro for **A-rank hunt trains**. Run it whenever the conductor posts a flag:
+
+1. **Ignores re-announcements.** A flag within 30 yalms of the previous one, within 2 minutes, does nothing.
+2. **Waits until you're on the flag's map.** Cross-zone travel is left to your teleport plugin.
+3. **Picks the fastest way there.** It either flies directly or teleports to a closer aetheryte on the same map first.
+4. **Flies.** Within 800 yalms, vnavmesh plans the whole route. Further away, it starts immediately on a terrain-following straight line, climbs over unexpected walls, and hands over to vnavmesh at 800 yalms without stopping.
+5. **Targets the A rank at the flag.** It only picks a live, hostile hunt mark of the chosen rank near the flag, and keeps re-targeting until the target sticks.
+6. **Turns BossMod on for the fight and off when the mark dies.** It also turns BossMod off at the start of every new flag, so it never fights trash while travelling.
+7. **Learns your real teleport time and flying speed**, so the route choice in step 3 improves with use.
+
+### Requirements
+
+- [Dalamud](https://goatcorp.github.io/) with:
+  - **Something Need Doing**: repo `https://puni.sh/api/repository/croizat`
+  - **vnavmesh**: repo `https://puni.sh/api/repository/veyn`
+  - **BossMod** (optional, for the fight presets): `VBM AI` and `VBM Default`, or change the commands in settings
+- A plugin that handles cross-zone travel to the flag (the macro only moves you within the current map)
+
+### Install
+
+1. Open SND (`/snd`) and create a new macro. Use the **Optional: Import from Github** section of the dialog.
+2. Paste this URL into **GitHub URL**:
+
+   ```
+   https://github.com/FilipVozar/ffxiv/blob/main/snd/HuntFlag.lua
+   ```
+
+3. Put this on a hotbar, using the name you gave the macro:
+
+   ```
+   /snd run "HuntFlag"
+   ```
+
+### Updates
+
+SND checks GitHub for a newer commit of the file when it loads (game start or plugin reload). If auto-update is on, which is the default, it installs the update automatically. You can also check by hand in the macro editor and roll back to any earlier commit from the version history.
+
+**Your settings survive updates.** They're SND macro configs, not values in the code. Edit them in the macro's settings panel.
+
+### Settings
+
+| Section | Setting | Default | What it does |
+|---|---|---|---|
+| General | Debug | on | Prints decisions and timings in chat |
+| Flags | DuplicateLeeway / DuplicateMemory | 30 y / 120 s | When a new flag counts as a re-announcement |
+| Route choice | Learn | on | Learns teleport time and flying speed from your trips |
+| Route choice | FlySpeed / TeleportTime / RideSpeed | 13 / 12 / 9 | Starting estimates, used until learned |
+| Targeting | AutoTarget / TargetRank | on / A | Which hunt mark to target (A, S, B, Any) |
+| Targeting | TargetRadius / TargetConfirm / TargetWait | 60 y / 45 y / 5 s | How close to the flag the mark must be, when the target counts as stuck, how long to keep trying after landing |
+| BossMod | AutoBossMod / BossModOn / BossModOff | on / VBM AI + VBM Default | Commands, separated by `;` |
+| BossMod | FightTimeout | 600 s | Turns BossMod off if the kill takes longer than this |
+| Movement | Mount / WalkOnly / NavRange | Roulette / 40 y / 800 y | Mount to use, walk-only distance, distance below which vnavmesh plans the route |
+| Movement | Clearance / ClimbRetry / MaxRetries | 20 y / 40 y / 2 | Straight-line flight height and wall recovery |
+| Advanced | PlanLead, ClimbSlope, DescentSlope, Stuck* | | Fine-tuning for straight-line flights |
+
+Learned timings are stored in `%TEMP%\snd_hunt_learned.txt`. Delete that file to start learning again from the defaults.
+
+### Disclaimer
+
+Third-party plugins and automation are against the FINAL FANTASY XIV Terms of Service. Use at your own risk, and stay at your keyboard.
