@@ -1,7 +1,7 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.5.0
+version: 1.5.1
 description: >-
   Hunt-train flag mover for A-rank trains. Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
@@ -58,7 +58,7 @@ configs:
     section: Route choice
     description: Ground mount speed (yalms/s) in zones where you can't fly.
   AetheryteBlacklist:
-    default: The Macarenses Angle
+    default: The Macarenses Angle; Bestways Burrow
     section: Route choice
     description: Aetherytes never to teleport to, separated by semicolons (e.g. ones inside a city where the way out takes long).
   AutoTarget:
@@ -240,7 +240,7 @@ local FLY_SPEED     = cfg("FlySpeed", 13)
 local TELEPORT_TIME = cfg("TeleportTime", 12)
 local RIDE_SPEED    = cfg("RideSpeed", 9)
 local AETH_BLACKLIST = {}
-for _, n in ipairs(commandList(cfg("AetheryteBlacklist", "The Macarenses Angle"))) do AETH_BLACKLIST[n:lower()] = true end
+for _, n in ipairs(commandList(cfg("AetheryteBlacklist", "The Macarenses Angle; Bestways Burrow"))) do AETH_BLACKLIST[n:lower()] = true end
 
 local AUTO_TARGET   = cfg("AutoTarget", true)
 local TARGET_RANK   = ({ B = 1, A = 2, S = 3 })[cfg("TargetRank", "A")]  -- nil = any hunt mark
@@ -271,7 +271,7 @@ local STUCK_GRACE   = cfg("StuckGrace", 1.0)
 
 local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.5.0"
+local VERSION       = "1.5.1"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"

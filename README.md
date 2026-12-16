@@ -51,7 +51,7 @@ SND checks GitHub for a newer commit of the file when it loads (game start or pl
 | Flags | DuplicateLeeway / DuplicateMemory | 100 y / 120 s | When a new flag counts as a re-announcement (memory starts when the run ends) |
 | Route choice | Learn | on | Learns teleport time and flying speed from your trips |
 | Route choice | FlySpeed / TeleportTime / RideSpeed | 13 / 12 / 9 | Starting estimates, used until learned |
-| Route choice | AetheryteBlacklist | The Macarenses Angle | Aetherytes never to teleport to (`;`-separated), e.g. ones inside a city |
+| Route choice | AetheryteBlacklist | The Macarenses Angle; Bestways Burrow | Aetherytes never to teleport to (`;`-separated), e.g. ones inside a city |
 | Targeting | AutoTarget / TargetRank | on / A | Which hunt mark to target (A, S, B, Any) |
 | Targeting | TargetRadius / TargetConfirm / TargetWait | 60 y / 45 y / 5 s | How close to the flag the mark must be, when the target counts as stuck, how long to keep trying after landing |
 | Targeting | SteerToMark / SteerDistance | on / 10 y | Head for the mark's exact position once it has loaded in; re-path when it's this far from where you're heading |

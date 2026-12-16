@@ -2,6 +2,9 @@
 
 ## HuntFlag
 
+### 1.5.1
+- Bestways Burrow (Mare Lamentorum) added to the default `AetheryteBlacklist`. Existing installs keep their saved list; add it there by hand.
+
 ### 1.5.0
 - Steer to the mark: once the mark has loaded in, the macro heads for its exact position instead of the conductor's flag, and re-paths if it wanders or gets pulled (`SteerToMark`, `SteerDistance`). The current path keeps running while the new one is planned.
 - Once found, the mark is followed by its ID, even if it then moves further than `TargetRadius` from the flag.
