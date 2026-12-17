@@ -2,6 +2,27 @@
 
 ## HuntFlag
 
+### 1.8.0
+- A new flag while you're still travelling to the current mark no longer drops it (conductors often post the next train's location before the last mark is dead). The macro finishes the current mark, then goes to the new flag, which is kept even if the conductor re-posts the current mark in between. It moves on early only if:
+  - you're at the current flag and its mark isn't there (already killed),
+  - your teleport plugin took you to the new flag's zone, or
+  - you've waited 10 s for a teleport to the current mark's zone while already in the new flag's zone.
+- New settings: `NewFlagMidLeg` (go back to switching immediately) and `MarkVisibleRange`.
+- Smarter re-announcement matching:
+  - During a fight, a flag near the mob's current position is a re-announcement. A flag near the original flag but away from the mob is treated as the zone's other A rank and queued.
+  - After a kill, only an exact re-post of the same flag counts as a duplicate, also for the next run.
+  - A flag that looked like a re-post while travelling is reconsidered if the mark is never found there (it may be the zone's other A rank).
+- Fixed: all movement goes to the current leg's coordinates. `/vnav flyflag` and `/vnav moveflag` followed whatever flag was on the map, which could already be the next one.
+- Fixed (from code review):
+  - A zone change or loading screen mid-leg could crash the macro. It now redoes the leg.
+  - vnav refusing a path while it was still busy is retried. Stopping well short of the destination re-paths up to twice.
+  - With `AutoTarget` off, BossMod still turns on for the mark and off when it dies.
+  - A single targeting error no longer disables targeting and BossMod for the rest of the leg.
+  - Starting a leg already in combat with the mark engages it straight away.
+  - The walk-instead-of-mount shortcut now also requires the flag to be at about the same height.
+  - Waiting to arrive in the flag's zone gives up after 15 minutes.
+  - Fewer scans of the mob list per second.
+
 ### 1.7.1
 - Debug wording: a teleport that's slower than flying is reported as "would be Ns slower" instead of a negative saving.
 

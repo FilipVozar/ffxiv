@@ -6,7 +6,7 @@ FINAL FANTASY XIV tools and macros.
 
 [`snd/HuntFlag.lua`](snd/HuntFlag.lua) is a [Something Need Doing](https://github.com/Jaksuhn/SomethingNeedDoing) Lua macro for **A-rank hunt trains**. Run it whenever the conductor posts a flag:
 
-1. **Follows the conductor.** Re-announcements (a flag within 100 yalms of the current one, or near the mark you're fighting) are ignored. A real new flag mid-flight switches course right away. A new flag mid-fight is handled after the kill. Run it on every flag (for example from HuntTrainAssistant): SND ignores the call if it's already running, and the running macro picks up the new flag itself.
+1. **Follows the conductor.** Re-announcements (a flag within 100 yalms of the current one, or near the mark you're fighting) are ignored. A new flag while you're travelling to or fighting the current mark is queued: the current mark is finished first (it might be a "next train" announcement), then the macro goes to the new flag. If the current mark turns out to be dead already, it moves on as soon as you reach its spot. Run it on every flag (for example from HuntTrainAssistant): SND ignores the call if it's already running, and the running macro picks up the new flag itself.
 2. **Waits until you're on the flag's map.** Cross-zone travel is left to your teleport plugin.
 3. **Picks the fastest way there.** It either flies directly or teleports to a closer aetheryte on the same map first. It compares flight times over the ground along each route, so an aetheryte at the foot of a cliff isn't mistaken for a shortcut to a flag on the plateau above.
 4. **Flies.** Within 800 yalms, vnavmesh plans the whole route. Further away, it starts immediately on a terrain-following straight line, climbs over unexpected walls, and hands over to vnavmesh at 800 yalms without stopping.
@@ -49,6 +49,7 @@ SND checks GitHub for a newer commit of the file when it loads (game start or pl
 |---|---|---|---|
 | General | Debug | on | Prints decisions and timings in chat |
 | Flags | DuplicateLeeway / DuplicateMemory | 100 y / 120 s | When a new flag counts as a re-announcement (memory starts when the run ends) |
+| Flags | NewFlagMidLeg / MarkVisibleRange | Finish current mark / 40 y | What to do with a new flag while travelling; how close to the current flag before deciding its mark is gone |
 | Route choice | Learn | on | Learns teleport time and flying speed from your trips |
 | Route choice | FlySpeed / TeleportTime / RideSpeed | 13 / 12 / 9 | Starting estimates, used until learned |
 | Route choice | TeleportMargin | 5 s | Only teleport if it's at least this much faster than flying directly |

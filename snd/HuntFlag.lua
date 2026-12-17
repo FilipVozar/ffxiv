@@ -1,7 +1,7 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.7.1
+version: 1.8.0
 description: >-
   Hunt-train flag mover for A-rank trains. Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
@@ -64,6 +64,19 @@ configs:
     max: 60.0
     section: Route choice
     description: Seconds. Only teleport if it's estimated to be at least this much faster than flying directly.
+  NewFlagMidLeg:
+    default: Finish current mark
+    choices: [Finish current mark, Switch immediately]
+    is_choice: true
+    section: Flags
+    description: A new flag while still travelling to the current mark. Finish current mark = keep going and only move on once the mark is dead or gone (handles "next train" announcements). Switch immediately = drop the current mark.
+  MarkVisibleRange:
+    default: 40
+    type: int
+    min: 10
+    max: 100
+    section: Flags
+    description: Yalms. When a new flag is waiting and you're this close to the current flag but its mark isn't there (killed already), move on. Keep it small enough that a mark up to TargetRadius from the flag would already have loaded in.
   AetheryteBlacklist:
     default: The Macarenses Angle; Bestways Burrow
     section: Route choice
@@ -254,6 +267,8 @@ local FLY_SPEED     = cfg("FlySpeed", 13)
 local TELEPORT_TIME = cfg("TeleportTime", 12)
 local RIDE_SPEED    = cfg("RideSpeed", 9)
 local TP_MARGIN     = cfg("TeleportMargin", 5.0)
+local SWITCH_NOW    = cfg("NewFlagMidLeg", "Finish current mark") == "Switch immediately"
+local VISIBLE_RANGE = cfg("MarkVisibleRange", 40)
 local AETH_BLACKLIST = {}
 for _, n in ipairs(commandList(cfg("AetheryteBlacklist", "The Macarenses Angle; Bestways Burrow"))) do AETH_BLACKLIST[n:lower()] = true end
 
@@ -285,9 +300,10 @@ local STUCK_WINDOW  = cfg("StuckWindow", 0.6)
 local STUCK_RATIO   = cfg("StuckRatio", 0.35)
 local STUCK_GRACE   = cfg("StuckGrace", 1.0)
 
+local ZONE_WAIT     = 900    -- seconds to wait to arrive in the flag's zone before giving up
 local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.7.1"
+local VERSION       = "1.8.0"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"
@@ -380,27 +396,60 @@ end
 local target = getFlag()
 if not target then yield("/echo [Hunt] No flag set.") return end
 
+-- STATE_FILE: zone x z time killed. After a kill only a near-identical flag (an exact
+-- re-post of the same link) is a duplicate: another A rank can be close to the dead one.
+local KILLED_LEEWAY = 5
+local function near(a, b, r)
+    return a ~= nil and b ~= nil and a.zone == b.zone and dist(a.x, a.z, b.x, b.z) < r
+end
 local last = readNums(STATE_FILE)
-if last and #last == 4 and os.time() - last[4] < MEMORY
-   and sameFlag(target, { zone = last[1], x = last[2], z = last[3] }) then
-    log("same flag as before, ignoring")
-    return
+if last and #last >= 4 and os.time() - last[4] < MEMORY then
+    local lf = { zone = last[1], x = last[2], z = last[3] }
+    if near(target, lf, last[5] == 1 and KILLED_LEEWAY or LEEWAY) then
+        log("same flag as before, ignoring")
+        return
+    end
 end
 log("HuntFlag " .. VERSION .. ", timer: " .. (now == os.clock and "os.clock" or "Stopwatch"))
 
+-- Per-leg state (reset by the main loop for every flag we go to):
+--  killed      the leg's mark died (re-announcement matching gets strict, see above)
+--  interrupted the leg was cut short by a zone change / loading screen: redo it
+local leg = { startZone = 0, noted = false, killed = false, interrupted = false }
 local fightPos = nil      -- current position of the mark being fought
 local seen = {}           -- flags recognised as re-announcements of the current target
+local queued = nil        -- the latest genuinely new flag, kept even if the map flag changes back
+local handled = {}        -- flags of earlier legs (targets + re-announcements): never "new" again
 
--- Is this flag (a re-announcement of) what we're working on? Near our flag, near any
--- flag already recognised, or near the mark we're fighting (it may have been pulled).
+-- Is this flag (a re-announcement of) what we're working on? Each flag recognised as a
+-- re-announcement is remembered in `seen`, so it stays recognised after the kill.
+--  * an exact re-post (within a few yalms) of our flag or of a remembered one: yes
+--  * while fighting: yes if it's near the mark's current position (re-post where the
+--    mob was pulled to), otherwise no, even if it's close to our flag (it's probably
+--    the zone's other A rank)
+--  * while travelling: yes if within DuplicateLeeway of our flag or a remembered one
+--  * after the kill: only exact re-posts
+local function remember(f, loose)
+    for _, s in ipairs(seen) do if near(f, s, KILLED_LEEWAY) then return end end
+    seen[#seen + 1] = { zone = f.zone, x = f.x, z = f.z, loose = loose }
+end
 local function owns(f)
     if f == nil then return true end                      -- flag cleared: keep going
-    if sameFlag(f, target) then return true end
-    for _, s in ipairs(seen) do if sameFlag(f, s) then return true end end
-    if fightPos and f.zone == target.zone and dist(f.x, f.z, fightPos.x, fightPos.z) < TARGET_RADIUS then
-        seen[#seen + 1] = f
-        return true
+    if near(f, target, KILLED_LEEWAY) then return true end
+    for _, s in ipairs(seen) do
+        -- a loose match (made while travelling) only counts if the mark was actually
+        -- fought: if it was never found, that flag may well be the zone's other A rank
+        if near(f, s, KILLED_LEEWAY) and not (s.loose and leg.notFound) then return true end
     end
+    if leg.killed then return false end
+    if fightPos then
+        if f.zone == target.zone and dist(f.x, f.z, fightPos.x, fightPos.z) < TARGET_RADIUS then
+            remember(f, false)
+            return true
+        end
+        return false
+    end
+    if near(f, target, LEEWAY) then remember(f, true) return true end   -- no chaining via seen
     return false
 end
 
@@ -408,16 +457,87 @@ local lastTouch = 0
 local function touch(force)
     if force or os.time() - lastTouch >= 2 then
         lastTouch = os.time()
-        writeNums(STATE_FILE, target.zone, target.x, target.z, lastTouch)
+        writeNums(STATE_FILE, target.zone, target.x, target.z, lastTouch, leg.killed and 1 or 0)
     end
 end
 
--- true when a different flag was set: the current leg stops and the main loop
--- (bottom of the file) switches to the new flag
+-- A genuinely new flag while a leg is in progress is queued: the current mark is finished
+-- first (the conductor may be announcing the next train), then the main loop at the
+-- bottom goes to the queued flag. Queued flags survive the map flag changing back (the
+-- conductor re-posting the current mark). The leg is abandoned early only
+--  * if NewFlagMidLeg is "Switch immediately",
+--  * if the teleport plugin took us to the queued flag's zone (or we've been sitting in
+--    that zone for 10 s waiting for a teleport to the current mark that never came), or
+--  * (in finish()) if we're at the current flag and its mark isn't there.
+local function wasHandled(f)
+    for _, h in ipairs(handled) do if near(f, h, KILLED_LEEWAY) then return true end end
+    return false
+end
+
+local function pendingFlag()
+    local f = getFlag()
+    if f ~= nil and not owns(f) and not wasHandled(f) then queued = f else touch() end
+    return queued
+end
+
+local function legInterrupted()
+    if Svc.ClientState.TerritoryType ~= target.zone or Svc.Condition[BetweenAreas]
+       or Entity.Player == nil then
+        leg.interrupted = true
+        log("zone change / loading screen during the leg")
+        return true
+    end
+    return false
+end
+
 local function superseded()
-    if owns(getFlag()) then touch() return false end
-    log("new flag set, switching to it")
-    return true
+    local f = pendingFlag()
+    if Svc.Condition[Casting] or Svc.Condition[BetweenAreas] then leg.lastTp = now() end
+    if not f then return false end
+    if SWITCH_NOW then log("new flag set, switching to it") return true end
+    if not leg.noted then
+        leg.noted, leg.pendingSince = true, now()
+        log(string.format("next flag announced (zone %d), finishing the current mark first", f.zone))
+    end
+    local here = Svc.ClientState.TerritoryType
+    if here == f.zone and here ~= target.zone then
+        if here ~= leg.startZone then
+            log("teleported to the next flag's zone, switching to it")
+            return true
+        end
+        if leg.waitingForZone and now() - math.max(leg.pendingSince or now(), leg.lastTp or -1e9) > 10 then
+            log("no teleport to the current mark's zone, and the next flag is here: switching to it")
+            return true
+        end
+    end
+    return false
+end
+
+-- vnav movement with retry: PathfindAndMoveTo is refused while another pathfind is
+-- still running, so keep trying for up to ~10 s.
+local function moveTo(x, y, z, fly)
+    for _ = 1, 100 do
+        if not IPC.vnavmesh.PathfindInProgress() then
+            local ok, started = pcall(function() return IPC.vnavmesh.PathfindAndMoveTo(Vector3(x, y, z), fly) end)
+            if ok and started ~= false then return true end
+        end
+        yield(POLL)
+    end
+    log("vnav refused the path")
+    return false
+end
+
+local function floorY(x, z)
+    local fl = IPC.vnavmesh.PointOnFloor(Vector3(x, 1024, z), true, 5)
+    return fl and fl.Y or nil
+end
+
+-- Move to this leg's target. Never "/vnav flyflag" / "moveflag": those follow whatever
+-- flag is on the map now, which may already be the next one.
+local function goTarget(fly)
+    local pl = Entity.Player
+    local y = floorY(target.x, target.z) or (pl and pl.Position.Y) or 0
+    return moveTo(target.x, y, target.z, fly)
 end
 
 -- ----------------------- targeting -----------------------
@@ -446,16 +566,23 @@ end
 
 -- Targeting state. The game can drop a target that was set from far away, so we
 -- keep re-applying it until it has stuck while we're within TARGET_CONFIRM yalms.
-local tgt = { done = not AUTO_TARGET, broken = false, lastSetId = nil, clears = 0 }
-local function targetStep(arrived)
-    if tgt.done or tgt.broken then return end
+-- With AutoTarget off the mark is only identified (for the fight), not targeted.
+local tgt = { done = false, errors = 0, lastSetId = nil, clears = 0 }
+local function targetStep(arrived, mark, fromFlag)
+    if tgt.done or tgt.errors >= 5 or not mark then return end
     local ok, err = pcall(function()
-        local mark, fromFlag = findMark()
-        if not mark then return end
         local id, range = mark.EntityId, mark.DistanceTo
+        local inRange = range <= TARGET_CONFIRM or (arrived and range <= TARGET_CONFIRM * 2)
+        if not AUTO_TARGET then
+            if inRange then
+                tgt.done, tgt.id = true, id
+                log(string.format("mark found: %s (rank %d) at %.0fy (not targeting)", mark.Name, mark.HuntRank, range))
+            end
+            return
+        end
         local cur = Entity.Target
         if cur and cur.EntityId == id then
-            if range <= TARGET_CONFIRM or arrived then
+            if inRange or arrived then
                 tgt.done, tgt.id = true, id
                 log(string.format("target confirmed: %s (rank %d) at %.0fy", mark.Name, mark.HuntRank, range))
             end
@@ -470,9 +597,11 @@ local function targetStep(arrived)
         mark:SetAsTarget()
         tgt.lastSetId = id
     end)
-    if not ok then
-        tgt.broken = true
-        log("targeting failed, disabled for this run: " .. tostring(err))
+    if ok then
+        tgt.errors = 0
+    else
+        tgt.errors = tgt.errors + 1
+        if tgt.errors >= 5 then log("targeting keeps failing, giving up for this mark: " .. tostring(err)) end
     end
 end
 
@@ -512,11 +641,12 @@ local function fight(id)
         local pos = markPos(id)
         if not pos then why = "mark dead" break end
         fightPos = pos
-        if not nextFlag then
-            if owns(getFlag()) then touch()
-            else nextFlag = true; log("next flag announced, finishing this fight first") end
+        if pendingFlag() and not nextFlag then
+            nextFlag = true
+            if not leg.noted then leg.noted = true; log("next flag announced, finishing this fight first") end
         end
     end
+    if why == "mark dead" then leg.killed = true end
     fightPos = nil
     bossmod(false)
     log((AUTO_BOSSMOD and "BossMod off" or "fight over") .. " (" .. why .. ")")
@@ -524,54 +654,81 @@ end
 
 -- After the final movement command: keep working on the target until it sticks,
 -- learn flying speed on arrival, then keep trying TARGET_WAIT more seconds if needed.
+local ARRIVE_TOL = 20
 local function finish(flightStart, d0)
     local arrivedAt = nil
-    local dest = { x = target.x, z = target.z }          -- where vnav is currently heading
-    local lastSteer = -1e9
+    local dest = { x = target.x, y = floorY(target.x, target.z), z = target.z }   -- where vnav is heading
+    local lastSteer, repaths = -1e9, 0
+    local lastSeen, inRangeSince = -1e9, nil             -- for "mark already gone" with a flag waiting
     yield(POLL)
     for i = 0, 3000 do                                   -- up to ~5 min
-        if superseded() then return end
-        if i % 2 == 0 then targetStep(arrivedAt ~= nil) end
+        if superseded() or legInterrupted() then return end
+        local q = Entity.Player.Position
+
+        -- one object-table scan every other poll, shared by targeting, steering and the gone check
+        local mark, fromFlag = nil, nil
+        if i % 2 == 0 then
+            local okM, m, ff = pcall(findMark)
+            if okM and m then mark, fromFlag, lastSeen = m, ff, now() end
+            targetStep(arrivedAt ~= nil, mark, fromFlag)
+
+            -- A next flag is waiting and we're at the current flag, but its mark isn't
+            -- there (already killed): don't land and wait, move on now.
+            if dist(q.X, q.Z, target.x, target.z) <= VISIBLE_RANGE then
+                inRangeSince = inRangeSince or now()
+                if queued and now() - math.max(lastSeen, inRangeSince) > 2 then
+                    log("current mark isn't here any more, moving on to the next flag")
+                    leg.killed, leg.notFound = true, true
+                    return
+                end
+            else
+                inRangeSince = nil
+            end
+        end
 
         -- Steer to the mark: once it has loaded in, its exact position beats the
         -- conductor's flag. Re-path when it's SteerDistance or more from where we're
         -- heading (flag was off, or the mob wandered / got pulled). The current path
         -- keeps running while vnav plans the new one.
-        if STEER and not arrivedAt and i % 3 == 1 and now() - lastSteer > 1
+        if STEER and mark and not arrivedAt and now() - lastSteer > 1
            and not IPC.vnavmesh.PathfindInProgress() then
-            local ok, mark = pcall(findMark)
-            if ok and mark then
-                local m = mark.Position
-                local q = Entity.Player.Position
-                if dist(m.X, m.Z, dest.x, dest.z) >= STEER_DIST and dist(q.X, q.Z, m.X, m.Z) > 8 then
-                    local fly = Svc.Condition[Mounted] and Player.CanFly
-                    local okP, started = pcall(function() return IPC.vnavmesh.PathfindAndMoveTo(Vector3(m.X, m.Y, m.Z), fly) end)
-                    lastSteer = now()
-                    if okP and started ~= false then
-                        log(string.format("mark is %.0fy from %s, heading to it", dist(m.X, m.Z, dest.x, dest.z),
-                            (dest.x == target.x and dest.z == target.z) and "the flag" or "its last position"))
-                        dest = { x = m.X, z = m.Z }
-                    end
+            local m = mark.Position
+            if dist(m.X, m.Z, dest.x, dest.z) >= STEER_DIST and dist(q.X, q.Z, m.X, m.Z) > 8 then
+                local fly = Svc.Condition[Mounted] and Player.CanFly
+                local okP, started = pcall(function() return IPC.vnavmesh.PathfindAndMoveTo(Vector3(m.X, m.Y, m.Z), fly) end)
+                lastSteer = now()
+                if okP and started ~= false then
+                    log(string.format("mark is %.0fy from %s, heading to it", dist(m.X, m.Z, dest.x, dest.z),
+                        (dest.x == target.x and dest.z == target.z) and "the flag" or "its last position"))
+                    dest = { x = m.X, y = m.Y, z = m.Z }
                 end
             end
         end
 
         if not arrivedAt and not IPC.vnavmesh.IsRunning() and not IPC.vnavmesh.PathfindInProgress() then
-            arrivedAt = now()
-            local q = Entity.Player.Position
-            local secs = flightStart and (arrivedAt - flightStart) or 0
-            if LEARN and flightStart and dist(q.X, q.Z, dest.x, dest.z) < 15 and secs > 3 then
-                local s = d0 / secs
-                FLY_SPEED, flyN = blend(FLY_SPEED, flyN, s), flyN + 1
-                saveLearned()
-                log(string.format("flew %.0fy in %.1fs = %.1f y/s (avg %.1f)", d0, secs, s, FLY_SPEED))
+            local off = dist(q.X, q.Z, dest.x, dest.z)
+            if off > ARRIVE_TOL and repaths < 2 then
+                -- vnav stopped well short (failed path, stuck, user input): try again
+                repaths = repaths + 1
+                log(string.format("vnav stopped %.0fy short, re-pathing (%d/2)", off, repaths))
+                moveTo(dest.x, dest.y or q.Y, dest.z, Svc.Condition[Mounted] and Player.CanFly)
+            else
+                arrivedAt = now()
+                local secs = flightStart and (arrivedAt - flightStart) or 0
+                if LEARN and flightStart and off < 15 and secs > 3 and repaths == 0 then
+                    local s = d0 / secs
+                    FLY_SPEED, flyN = blend(FLY_SPEED, flyN, s), flyN + 1
+                    saveLearned()
+                    log(string.format("flew %.0fy in %.1fs = %.1f y/s (avg %.1f)", d0, secs, s, FLY_SPEED))
+                end
             end
         end
-        if arrivedAt and (tgt.done or tgt.broken or now() - arrivedAt > TARGET_WAIT) then
+        if arrivedAt and (tgt.done or tgt.errors >= 5 or now() - arrivedAt > TARGET_WAIT) then
             if tgt.done then
                 fight(tgt.id)
-            elseif not tgt.broken then
+            elseif tgt.errors < 5 then
                 log(tgt.lastSetId and "target never stuck" or "no hunt mark found near the flag")
+                if not tgt.lastSetId then leg.killed, leg.notFound = true, true end
             end
             return
         end
@@ -587,11 +744,18 @@ local function handle()
     end
 
     -- ----------------------- 1. wait until on the flag's map -----------------------
+    local waitStart = now()
+    leg.waitingForZone = true
     while Svc.ClientState.TerritoryType ~= target.zone
           or Svc.Condition[BetweenAreas] or not Player.Available do
         if superseded() then return end
+        if now() - waitStart > ZONE_WAIT then
+            log("gave up waiting to arrive in the flag's zone")
+            return
+        end
         yield(POLL)
     end
+    leg.waitingForZone, leg.reached = false, true
 
     -- ----------------------- 2. navmesh loaded -----------------------
     while not IPC.vnavmesh.IsReady() do
@@ -603,9 +767,19 @@ local function handle()
     if Svc.Condition[InCombat] then
         log("in combat, running on foot")
         waitNoPathfind()
-        yield("/vnav moveflag")
+        goTarget(false)
+        local n3 = 0
         while Svc.Condition[InCombat] do
-            if superseded() then return end
+            if superseded() or legInterrupted() then return end
+            n3 = n3 + 1
+            if n3 % 5 == 0 then                              -- in combat with the mark itself?
+                local okM, m = pcall(findMark)
+                if okM and m and m.DistanceTo <= TARGET_CONFIRM * 2 then
+                    log("the mark is right here, engaging")
+                    finish(nil, 0)
+                    return
+                end
+            end
             yield(POLL)
         end
         waitNoPathfind()
@@ -616,10 +790,11 @@ local function handle()
     local d = dist(p.X, p.Z, target.x, target.z)
 
     -- ----------------------- short hop: just walk -----------------------
-    if d < WALK_ONLY then
+    local fy = floorY(target.x, target.z)
+    if d < WALK_ONLY and (fy == nil or math.abs(fy - p.Y) < 10) then
         log(string.format("%.0fy away, walking", d))
         waitNoPathfind()
-        yield("/vnav moveflag")
+        goTarget(false)
         finish(nil, 0)
         return
     end
@@ -715,9 +890,9 @@ local function handle()
     if bestAeth and bestTime + TP_MARGIN > directTime then
         local saved = directTime - bestTime
         if saved > 0 then
-            log(string.format("teleport to %s saves only %.0fs (< %.0fs margin)", bestName, saved, TP_MARGIN))
+            log(string.format("teleport to %s saves only %.1fs (< %.0fs margin)", bestName, saved, TP_MARGIN))
         else
-            log(string.format("teleport to %s would be %.0fs slower", bestName, -saved))
+            log(string.format("teleport to %s would be %.1fs slower", bestName, -saved))
         end
         bestAeth = nil
     end
@@ -730,11 +905,11 @@ local function handle()
         -- and retry once before giving up.
         waitNoPathfind()
         IPC.vnavmesh.Stop()
-        local s0 = Entity.Player.Position
+        local s0 = Entity.Player and Entity.Player.Position
         for _ = 1, 15 do
             yield(POLL)
-            local s1 = Entity.Player.Position
-            if math.abs(s1.X - s0.X) + math.abs(s1.Y - s0.Y) + math.abs(s1.Z - s0.Z) < 0.1 then break end
+            local s1 = Entity.Player and Entity.Player.Position
+            if not (s0 and s1) or math.abs(s1.X - s0.X) + math.abs(s1.Y - s0.Y) + math.abs(s1.Z - s0.Z) < 0.1 then break end
             s0 = s1
         end
         local tpStart = now()
@@ -770,7 +945,7 @@ local function handle()
         else
             log("teleport didn't start, flying from here")
         end
-        if superseded() then return end
+        if superseded() or legInterrupted() then return end
     end
 
     -- ----------------------- 5. mount -----------------------
@@ -795,7 +970,7 @@ local function handle()
 
     if not (mounted and Player.CanFly) then
         log(mounted and "can't fly here, riding" or "couldn't mount, running")
-        yield("/vnav moveflag")
+        goTarget(false)
         finish(nil, 0)
         return
     end
@@ -805,7 +980,7 @@ local function handle()
 
     if d <= NAV_RANGE then
         log(string.format("%.0fy, vnav plans the whole flight", d))
-        yield("/vnav flyflag")
+        goTarget(true)
     else
         -- long flight: fly a straight line now, let vnav plan only the last stretch
         local ListV3 = importType("System.Collections.Generic.List`1[System.Numerics.Vector3]")
@@ -813,10 +988,10 @@ local function handle()
         local okVec = Vector3 ~= nil and pcall(function() return Vector3(0, 0, 0) end)
         if not ListV3 or not okList or not wp or not okVec then
             log("couldn't build a waypoint list, falling back to vnav")
-            yield("/vnav flyflag")
+            goTarget(true)
         else
             local dx, dz = (target.x - p.X) / d, (target.z - p.Z) / d
-            local endS = d - 50                                   -- straight line ends 50y short of the flag
+            local endS = math.max(d - 50, d * 0.5)               -- straight line ends 50y short of the flag
 
             -- Altitude profile that follows the terrain instead of climbing over the
             -- highest point right away. Ground height every PROFILE_STEP yalms, then:
@@ -870,10 +1045,10 @@ local function handle()
             local graceUntil = now() + STUCK_GRACE
             while true do
                 yield(POLL)
-                if superseded() then return end
+                if superseded() or legInterrupted() then return end
                 local t, q = now(), Entity.Player.Position
                 local r = dist(q.X, q.Z, target.x, target.z)
-                if r <= NAV_RANGE or not IPC.vnavmesh.IsRunning() then break end
+                if r <= NAV_RANGE or (not IPC.vnavmesh.IsRunning() and not IPC.vnavmesh.PathfindInProgress()) then break end
                 local nowClimbing = q.Y < altAt(along(q.X, q.Z)) - 8
                 if nowClimbing ~= climbing then                  -- switching between climbing and cruising:
                     climbing, hist = nowClimbing, {}              -- restart the window and allow for the turn
@@ -909,7 +1084,7 @@ local function handle()
 
             -- Hand-over to vnavmesh. Plan from a point PLAN_LEAD seconds ahead on our line,
             -- keep flying straight while it plans, then switch to the finished path.
-            -- If anything about that fails, fall back to plain /vnav flyflag.
+            -- If anything about that fails, fall back to a plain vnav path to the flag.
             local q = Entity.Player.Position
             local speed = FLY_SPEED * 1.4                      -- effective -> rough raw speed
             if #hist >= 2 then
@@ -930,12 +1105,13 @@ local function handle()
             if okT and task then
                 local t0 = now()
                 for _ = 1, 150 do                                -- up to ~15 s
-                    if superseded() then return end
+                    if superseded() or legInterrupted() then return end
                     local okC, done = pcall(function() return task.IsCompleted end)
                     if not okC then break end
                     if done then
                         local okR, path = pcall(function() return task.Result end)
                         if okR and path and path.Count > 0 then
+                            waitNoPathfind()                     -- a pending SimpleMove would override it
                             IPC.vnavmesh.MoveTo(path, true)
                             switched = true
                             log(string.format("vnav path ready in %.1fs (planned %.0fy ahead)", now() - t0, lead))
@@ -946,9 +1122,8 @@ local function handle()
                 end
             end
             if not switched then
-                log("planned hand-over failed, using /vnav flyflag")
-                waitNoPathfind()
-                yield("/vnav flyflag")
+                log("planned hand-over failed, letting vnav plan from here")
+                goTarget(true)
             end
         end
     end
@@ -959,13 +1134,27 @@ end
 
 -- ----------------------- main loop -----------------------
 while true do
-    touch(true)
-    tgt = { done = not AUTO_TARGET, broken = false, lastSetId = nil, clears = 0 }
+    tgt = { done = false, errors = 0, lastSetId = nil, clears = 0 }
     fightPos, trackId = nil, nil
+    leg = { startZone = Svc.ClientState.TerritoryType, noted = false, killed = false, interrupted = false }
+    touch(true)
     handle()
-    local f = getFlag()
-    if f == nil or owns(f) then break end
-    log(string.format("next flag: zone %d (%.0f, %.0f)", f.zone, f.x, f.z))
-    target, seen = f, {}
+    local f = pendingFlag()
+    if not f and leg.interrupted and not leg.killed then
+        log("redoing the leg after the interruption")
+    else
+        if not f then                                    -- last chance for a flag set just now
+            yield("/wait 1")
+            f = pendingFlag()
+        end
+        if not f then break end
+        log(string.format("next flag: zone %d (%.0f, %.0f)", f.zone, f.x, f.z))
+        handled[#handled + 1] = target
+        for _, s in ipairs(seen) do
+            if not (s.loose and leg.notFound) then handled[#handled + 1] = s end
+        end
+        target, seen, queued = f, {}, nil
+    end
 end
-touch(true)
+if leg.reached then touch(true)
+else writeNums(STATE_FILE, target.zone, target.x, target.z, 0, 0) end   -- never got there: don't block a re-run
