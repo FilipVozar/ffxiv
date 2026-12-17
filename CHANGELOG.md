@@ -2,6 +2,9 @@
 
 ## HuntFlag
 
+### 1.7.0
+- New setting `TeleportMargin` (default 5 s): a teleport within the map is only used if it's estimated to be at least that much faster than flying directly.
+
 ### 1.6.0
 - Route choice takes height into account: flying directly and each teleport option are estimated over the actual ground along the way (cliffs and plateaus included), instead of by horizontal distance only. Climbs steeper than `ClimbSlope` are costed at the new `ClimbSpeed` setting.
 - Debug output lists every teleport option with its estimated time, distance and climb.
