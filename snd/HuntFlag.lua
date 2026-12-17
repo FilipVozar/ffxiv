@@ -301,6 +301,7 @@ local STUCK_RATIO   = cfg("StuckRatio", 0.35)
 local STUCK_GRACE   = cfg("StuckGrace", 1.0)
 
 local ZONE_WAIT     = 900    -- seconds to wait to arrive in the flag's zone before giving up
+local NAV_CHECK_TIMEOUT = 8  -- seconds to wait for the navmesh to match where we stand
 local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local ROUTE_CAP     = 300    -- route estimate: ignore surfaces more than this above the higher end
 local PROFILE_CAP   = 600    -- straight-line flights: same, more generous (mountain ranges)
@@ -540,6 +541,24 @@ local function groundY(x, z, top, extent)
     return g and g.Y or nil
 end
 
+-- Is vnav's navmesh really this zone's, fully loaded? Nav.IsReady only says *a* mesh is
+-- loaded: after a zone change vnav keeps the previous zone's mesh until it notices the new
+-- layout, and a freshly loaded mesh is marked reachable/unreachable a moment later
+-- (BuildProgress stays >= 0 until that's done). Lookups in that window use the wrong
+-- terrain. So also check that there's floor right under the character.
+local Flying = 77
+local function navmeshMatchesHere()
+    if not IPC.vnavmesh.IsReady() then return false end
+    local okP, prog = pcall(function() return IPC.vnavmesh.BuildProgress() end)
+    if okP and prog and prog >= 0 then return false end
+    local pl = Entity.Player
+    if not pl then return false end
+    if Svc.Condition[Flying] then return true end          -- can't check the floor from mid-air
+    local q = pl.Position
+    local g = IPC.vnavmesh.PointOnFloor(Vector3(q.X, q.Y + 3, q.Z), true, 3)
+    return g ~= nil and math.abs(g.Y - q.Y) < 4
+end
+
 -- landing height at the flag (also used as the vnav destination)
 local function floorY(x, z) return groundY(x, z, 1024, 5) end
 
@@ -768,11 +787,17 @@ local function handle()
     end
     leg.waitingForZone, leg.reached = false, true
 
-    -- ----------------------- 2. navmesh loaded -----------------------
-    while not IPC.vnavmesh.IsReady() do
+    -- ----------------------- 2. navmesh loaded (and really this zone's) -----------------------
+    local navStart = now()
+    while not navmeshMatchesHere() do
         if superseded() then return end
+        if now() - navStart > NAV_CHECK_TIMEOUT and IPC.vnavmesh.IsReady() then
+            log("couldn't confirm the navmesh matches this spot, continuing anyway")
+            break
+        end
         yield(POLL)
     end
+    if now() - navStart > 0.5 then log(string.format("navmesh ready after %.1fs", now() - navStart)) end
 
     -- ----------------------- 3. in combat: run on foot until it drops -----------------------
     if Svc.Condition[InCombat] then
@@ -964,7 +989,11 @@ local function handle()
                 loading = Svc.Condition[BetweenAreas]
             end
             while Svc.Condition[BetweenAreas] or not Player.Available do yield(POLL) end
-            while not IPC.vnavmesh.IsReady() do yield(POLL) end
+            local navStart = now()
+            while not navmeshMatchesHere() do
+                if now() - navStart > NAV_CHECK_TIMEOUT and IPC.vnavmesh.IsReady() then break end
+                yield(POLL)
+            end
             if loading then
                 local s = now() - tpStart
                 TELEPORT_TIME, teleN = blend(TELEPORT_TIME, teleN, s), teleN + 1
