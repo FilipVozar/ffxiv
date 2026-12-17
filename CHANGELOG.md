@@ -2,6 +2,17 @@
 
 ## HuntFlag
 
+### 1.8.2
+- Fixed: SND's settings panel crashed after updating to 1.8.1 ("The input string '13.0' was not in a correct format"). SND had carried over saved decimal values into settings that are now whole numbers. Those settings are renamed so old values aren't carried over:
+  - `FlySpeed` → `FlySpeedEstimate`
+  - `TeleportTime` → `TeleportSeconds`
+  - `RideSpeed` → `RideSpeedEstimate`
+  - `TeleportMargin` → `TeleportMarginSeconds`
+  - `ClimbSpeed` → `ClimbSpeedEstimate`
+  - `PlanLead` → `PlanLeadSeconds`
+
+  Learned timings are unaffected.
+
 ### 1.8.1
 - Fixed: on Windows set to a region that uses a decimal comma (e.g. Brazilian Portuguese), SND read decimal settings with the dot as a thousands separator, so `ClimbSlope` 1.0 became 10, `TeleportTime` 12.0 became 120, and so on. That caused absurd climb estimates and route choices. All settings are now whole numbers. Those whose unit changed were renamed, so saved values don't carry over:
   - `ClimbSlope` → `ClimbAngle` (degrees, 45)

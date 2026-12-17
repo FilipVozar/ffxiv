@@ -1,7 +1,7 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.8.1
+version: 1.8.2
 description: >-
   Hunt-train flag mover for A-rank trains. Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
@@ -36,28 +36,28 @@ configs:
     type: bool
     section: Route choice
     description: Learn your real teleport time and flying speed from your own trips.
-  FlySpeed:
+  FlySpeedEstimate:
     default: 13
     type: int
     min: 1
     max: 40
     section: Route choice
     description: Starting estimate of effective flying speed (yalms/s), used until learned.
-  TeleportTime:
+  TeleportSeconds:
     default: 12
     type: int
     min: 1
     max: 60
     section: Route choice
     description: Starting estimate of a teleport (cast + loading + navmesh ready, seconds), used until learned.
-  RideSpeed:
+  RideSpeedEstimate:
     default: 9
     type: int
     min: 1
     max: 30
     section: Route choice
     description: Ground mount speed (yalms/s) in zones where you can't fly.
-  TeleportMargin:
+  TeleportMarginSeconds:
     default: 5
     type: int
     min: 0
@@ -184,7 +184,7 @@ configs:
     max: 10
     section: Movement
     description: Stuck retries before handing over to vnavmesh pathfinding.
-  PlanLead:
+  PlanLeadSeconds:
     default: 3
     type: int
     min: 0
@@ -205,7 +205,7 @@ configs:
     max: 80
     section: Advanced
     description: Degrees. Steepest descent after a rise on straight-line flights.
-  ClimbSpeed:
+  ClimbSpeedEstimate:
     default: 6
     type: int
     min: 1
@@ -263,10 +263,10 @@ local LEEWAY        = cfg("DuplicateLeeway", 100)
 local MEMORY        = cfg("DuplicateMemory", 120)
 
 local LEARN         = cfg("Learn", true)
-local FLY_SPEED     = cfg("FlySpeed", 13)
-local TELEPORT_TIME = cfg("TeleportTime", 12)
-local RIDE_SPEED    = cfg("RideSpeed", 9)
-local TP_MARGIN     = cfg("TeleportMargin", 5)
+local FLY_SPEED     = cfg("FlySpeedEstimate", 13)
+local TELEPORT_TIME = cfg("TeleportSeconds", 12)
+local RIDE_SPEED    = cfg("RideSpeedEstimate", 9)
+local TP_MARGIN     = cfg("TeleportMarginSeconds", 5)
 local SWITCH_NOW    = cfg("NewFlagMidLeg", "Finish current mark") == "Switch immediately"
 local VISIBLE_RANGE = cfg("MarkVisibleRange", 40)
 local AETH_BLACKLIST = {}
@@ -292,12 +292,12 @@ local NAV_RANGE     = cfg("NavRange", 800)
 local CLEARANCE     = cfg("Clearance", 20)
 local CLIMB_RETRY   = cfg("ClimbRetry", 40)
 local MAX_RETRIES   = cfg("MaxRetries", 2)
-local PLAN_LEAD     = cfg("PlanLead", 3)
+local PLAN_LEAD     = cfg("PlanLeadSeconds", 3)
 -- angles are configured in degrees (whole numbers parse the same in every Windows locale;
 -- "1.0" would be read as 10 where the dot is a thousands separator)
 local CLIMB_SLOPE   = math.tan(math.rad(cfg("ClimbAngle", 45)))
 local DESCENT_SLOPE = math.tan(math.rad(cfg("DescentAngle", 17)))
-local CLIMB_SPEED   = cfg("ClimbSpeed", 6)
+local CLIMB_SPEED   = cfg("ClimbSpeedEstimate", 6)
 local STUCK_WINDOW  = cfg("StuckWindowMs", 600) / 1000
 local STUCK_RATIO   = cfg("StuckPercent", 35) / 100
 local STUCK_GRACE   = cfg("StuckGraceMs", 1000) / 1000
@@ -308,7 +308,7 @@ local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local ROUTE_CAP     = 300    -- route estimate: ignore surfaces more than this above the higher end
 local PROFILE_CAP   = 600    -- straight-line flights: same, more generous (mountain ranges)
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.8.1"
+local VERSION       = "1.8.2"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"

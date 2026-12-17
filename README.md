@@ -51,8 +51,8 @@ SND checks GitHub for a newer commit of the file when it loads (game start or pl
 | Flags | DuplicateLeeway / DuplicateMemory | 100 y / 120 s | When a new flag counts as a re-announcement (memory starts when the run ends) |
 | Flags | NewFlagMidLeg / MarkVisibleRange | Finish current mark / 40 y | What to do with a new flag while travelling; how close to the current flag before deciding its mark is gone |
 | Route choice | Learn | on | Learns teleport time and flying speed from your trips |
-| Route choice | FlySpeed / TeleportTime / RideSpeed | 13 / 12 / 9 | Starting estimates, used until learned |
-| Route choice | TeleportMargin | 5 s | Only teleport if it's at least this much faster than flying directly |
+| Route choice | FlySpeedEstimate / TeleportSeconds / RideSpeedEstimate | 13 / 12 / 9 | Starting estimates, used until learned |
+| Route choice | TeleportMarginSeconds | 5 s | Only teleport if it's at least this much faster than flying directly |
 | Route choice | AetheryteBlacklist | The Macarenses Angle; Bestways Burrow | Aetherytes never to teleport to (`;`-separated), e.g. ones inside a city |
 | Targeting | AutoTarget / TargetRank | on / A | Which hunt mark to target (A, S, B, Any) |
 | Targeting | TargetRadius / TargetConfirm / TargetWait | 60 y / 45 y / 5 s | How close to the flag the mark must be, when the target counts as stuck, how long to keep trying after landing |
@@ -61,7 +61,7 @@ SND checks GitHub for a newer commit of the file when it loads (game start or pl
 | BossMod | FightTimeout | 600 s | Turns BossMod off if the kill takes longer than this |
 | Movement | Mount / WalkOnly / NavRange | Roulette / 40 y / 800 y | Mount to use, walk-only distance, distance below which vnavmesh plans the route |
 | Movement | Clearance / ClimbRetry / MaxRetries | 20 y / 40 y / 2 | Straight-line flight height and wall recovery |
-| Advanced | PlanLead, ClimbAngle, ClimbSpeed, DescentAngle, StuckWindowMs, StuckPercent, StuckGraceMs | | Fine-tuning for straight-line flights |
+| Advanced | PlanLeadSeconds, ClimbAngle, ClimbSpeedEstimate, DescentAngle, StuckWindowMs, StuckPercent, StuckGraceMs | | Fine-tuning for straight-line flights |
 
 Learned timings are stored in `%TEMP%\snd_hunt_learned.txt`. Delete that file to start learning again from the defaults.
 
