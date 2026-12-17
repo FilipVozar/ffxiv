@@ -2,6 +2,10 @@
 
 ## HuntFlag
 
+### 1.6.0
+- Route choice takes height into account: flying directly and each teleport option are estimated over the actual ground along the way (cliffs and plateaus included), instead of by horizontal distance only. Climbs steeper than `ClimbSlope` are costed at the new `ClimbSpeed` setting.
+- Debug output lists every teleport option with its estimated time, distance and climb.
+
 ### 1.5.1
 - Bestways Burrow (Mare Lamentorum) added to the default `AetheryteBlacklist`. Existing installs keep their saved list; add it there by hand.
 

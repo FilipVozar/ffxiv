@@ -1,7 +1,7 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.5.1
+version: 1.6.0
 description: >-
   Hunt-train flag mover for A-rank trains. Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
@@ -185,6 +185,13 @@ configs:
     max: 5.0
     section: Advanced
     description: Max descent after a rise (yalms down per yalm forward).
+  ClimbSpeed:
+    default: 6.0
+    type: float
+    min: 1.0
+    max: 30.0
+    section: Advanced
+    description: Yalms/s for climbing steeper than ClimbSlope (an estimate), used when comparing routes over cliffs and plateaus.
   StuckWindow:
     default: 0.6
     type: float
@@ -265,13 +272,14 @@ local MAX_RETRIES   = cfg("MaxRetries", 2)
 local PLAN_LEAD     = cfg("PlanLead", 3)
 local CLIMB_SLOPE   = cfg("ClimbSlope", 1.0)
 local DESCENT_SLOPE = cfg("DescentSlope", 0.3)
+local CLIMB_SPEED   = cfg("ClimbSpeed", 6.0)
 local STUCK_WINDOW  = cfg("StuckWindow", 0.6)
 local STUCK_RATIO   = cfg("StuckRatio", 0.35)
 local STUCK_GRACE   = cfg("StuckGrace", 1.0)
 
 local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.5.1"
+local VERSION       = "1.6.0"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"
@@ -610,7 +618,42 @@ local function handle()
 
     -- ----------------------- 4. fly from here, or teleport within this map first? -----------------------
     local speed = Player.CanFly and FLY_SPEED or RIDE_SPEED
-    local bestTime, bestAeth = d / speed, nil
+
+    -- Estimated flight time from a point to the flag, including height: the ground along
+    -- the straight line is sampled, the route climbs at most ClimbSlope (anything steeper,
+    -- like a cliff right next to the start, is climbed at ClimbSpeed) and may dive freely
+    -- to the landing spot. Riding (no flying) just uses horizontal distance.
+    local COST_STEP = 20
+    local flagFloor = IPC.vnavmesh.PointOnFloor(Vector3(target.x, 1024, target.z), true, 5)
+    local function routeTime(sx, sy, sz)
+        local h = dist(sx, sz, target.x, target.z)
+        if not Player.CanFly or not flagFloor then return h / speed, 0 end
+        local n = math.max(1, math.ceil(h / COST_STEP))
+        local step = h / n
+        local alt = { [0] = sy }
+        for i = 1, n - 1 do
+            local f = i / n
+            local g = IPC.vnavmesh.PointOnFloor(Vector3(sx + (target.x - sx) * f, 2048, sz + (target.z - sz) * f), true, 8)
+            alt[i] = g and (g.Y + CLEARANCE) or -1e9
+        end
+        alt[n] = flagFloor.Y
+        for i = n - 1, 1, -1 do alt[i] = math.max(alt[i], alt[i + 1] - CLIMB_SLOPE * step) end
+        local t, climb = 0, 0
+        for i = 0, n - 1 do
+            local dy = alt[i + 1] - alt[i]
+            local maxUp = CLIMB_SLOPE * step
+            if dy > maxUp then
+                t = t + math.sqrt(step * step + maxUp * maxUp) / speed + (dy - maxUp) / CLIMB_SPEED
+            else
+                t = t + math.sqrt(step * step + dy * dy) / speed
+            end
+            if dy > 0 then climb = climb + dy end
+        end
+        return t, climb
+    end
+
+    local directTime, directClimb = routeTime(p.X, p.Y, p.Z)
+    local bestTime, bestAeth = directTime, nil
     -- attuned aetherytes, 0-based list; falls back to ipairs if indexing doesn't work
     local function aetherytes()
         local list = {}
@@ -647,13 +690,21 @@ local function handle()
             else
                 local ok, pos = pcall(function() return Instances.Telepo:GetAetherytePosition(a.AetheryteId) end)
                 if ok and pos then
-                    local t = TELEPORT_TIME + dist(pos.X, pos.Z, target.x, target.z) / speed
+                    local ay = pos.Y
+                    if ay == 0 then                          -- no height in the game data: use the ground there
+                        local g = IPC.vnavmesh.PointOnFloor(Vector3(pos.X, 2048, pos.Z), true, 8)
+                        if g then ay = g.Y end
+                    end
+                    local ft, climb = routeTime(pos.X, ay, pos.Z)
+                    local t = TELEPORT_TIME + ft
+                    log(string.format("  via %s: %.0fs (%.0fy away, climb %.0fy)", name, t, dist(pos.X, pos.Z, target.x, target.z), climb))
                     if t < bestTime then bestTime, bestAeth, bestName = t, a, name end
                 end
             end
         end
     end
-    log(string.format("direct %.0fs, best %.0fs via %s", d / speed, bestTime, bestAeth and ("teleport to " .. bestName) or "direct"))
+    log(string.format("direct %.0fs (%.0fy away, climb %.0fy) -> %s", directTime, d, directClimb,
+        bestAeth and string.format("teleport to %s (%.0fs)", bestName, bestTime) or "fly directly"))
 
     if bestAeth then
         -- Teleport is refused while moving, casting or still in an animation lock, so stop

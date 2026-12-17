@@ -8,7 +8,7 @@ FINAL FANTASY XIV tools and macros.
 
 1. **Follows the conductor.** Re-announcements (a flag within 100 yalms of the current one, or near the mark you're fighting) are ignored. A real new flag mid-flight switches course right away. A new flag mid-fight is handled after the kill. Run it on every flag (for example from HuntTrainAssistant): SND ignores the call if it's already running, and the running macro picks up the new flag itself.
 2. **Waits until you're on the flag's map.** Cross-zone travel is left to your teleport plugin.
-3. **Picks the fastest way there.** It either flies directly or teleports to a closer aetheryte on the same map first.
+3. **Picks the fastest way there.** It either flies directly or teleports to a closer aetheryte on the same map first. It compares flight times over the ground along each route, so an aetheryte at the foot of a cliff isn't mistaken for a shortcut to a flag on the plateau above.
 4. **Flies.** Within 800 yalms, vnavmesh plans the whole route. Further away, it starts immediately on a terrain-following straight line, climbs over unexpected walls, and hands over to vnavmesh at 800 yalms without stopping.
 5. **Heads for the mark itself, then targets it.** Once the A rank has loaded in, it re-paths to the mob's exact position (conductors' flags can be a bit off, and mobs wander). It only picks a live, hostile hunt mark of the chosen rank near the flag, and keeps re-targeting until the target sticks.
 6. **Turns BossMod on for the fight and off when the mark dies.** It also turns BossMod off at the start of every leg, so it never fights trash while travelling.
@@ -59,7 +59,7 @@ SND checks GitHub for a newer commit of the file when it loads (game start or pl
 | BossMod | FightTimeout | 600 s | Turns BossMod off if the kill takes longer than this |
 | Movement | Mount / WalkOnly / NavRange | Roulette / 40 y / 800 y | Mount to use, walk-only distance, distance below which vnavmesh plans the route |
 | Movement | Clearance / ClimbRetry / MaxRetries | 20 y / 40 y / 2 | Straight-line flight height and wall recovery |
-| Advanced | PlanLead, ClimbSlope, DescentSlope, Stuck* | | Fine-tuning for straight-line flights |
+| Advanced | PlanLead, ClimbSlope, ClimbSpeed, DescentSlope, Stuck* | | Fine-tuning for straight-line flights |
 
 Learned timings are stored in `%TEMP%\snd_hunt_learned.txt`. Delete that file to start learning again from the defaults.
 
