@@ -1,7 +1,7 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.7.0
+version: 1.7.1
 description: >-
   Hunt-train flag mover for A-rank trains. Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
@@ -287,7 +287,7 @@ local STUCK_GRACE   = cfg("StuckGrace", 1.0)
 
 local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.7.0"
+local VERSION       = "1.7.1"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"
@@ -713,7 +713,12 @@ local function handle()
     end
     -- teleport only if it beats flying directly by at least TeleportMargin seconds
     if bestAeth and bestTime + TP_MARGIN > directTime then
-        log(string.format("teleport to %s saves only %.0fs (< %.0fs margin)", bestName, directTime - bestTime, TP_MARGIN))
+        local saved = directTime - bestTime
+        if saved > 0 then
+            log(string.format("teleport to %s saves only %.0fs (< %.0fs margin)", bestName, saved, TP_MARGIN))
+        else
+            log(string.format("teleport to %s would be %.0fs slower", bestName, -saved))
+        end
         bestAeth = nil
     end
     log(string.format("direct %.0fs (%.0fy away, climb %.0fy) -> %s", directTime, d, directClimb,

@@ -2,6 +2,9 @@
 
 ## HuntFlag
 
+### 1.7.1
+- Debug wording: a teleport that's slower than flying is reported as "would be Ns slower" instead of a negative saving.
+
 ### 1.7.0
 - New setting `TeleportMargin` (default 5 s): a teleport within the map is only used if it's estimated to be at least that much faster than flying directly.
 
