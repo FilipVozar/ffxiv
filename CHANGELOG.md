@@ -12,6 +12,7 @@
   - During a fight, a flag near the mob's current position is a re-announcement. A flag near the original flag but away from the mob is treated as the zone's other A rank and queued.
   - After a kill, only an exact re-post of the same flag counts as a duplicate, also for the next run.
   - A flag that looked like a re-post while travelling is reconsidered if the mark is never found there (it may be the zone's other A rank).
+- Fixed: ground heights could come from unreachable surfaces far above the terrain (arches, overhangs, stray geometry in vnavmesh's locally built map). That produced absurd climb estimates and could send vnav to a point high in the sky. Ground lookups now prefer reachable surfaces, ignore anything far above the route, and smooth out single odd samples. Debug shows the ground heights used for the direct route.
 - Fixed: all movement goes to the current leg's coordinates. `/vnav flyflag` and `/vnav moveflag` followed whatever flag was on the map, which could already be the next one.
 - Fixed (from code review):
   - A zone change or loading screen mid-leg could crash the macro. It now redoes the leg.

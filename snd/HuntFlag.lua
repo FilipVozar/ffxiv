@@ -302,6 +302,8 @@ local STUCK_GRACE   = cfg("StuckGrace", 1.0)
 
 local ZONE_WAIT     = 900    -- seconds to wait to arrive in the flag's zone before giving up
 local PROFILE_STEP  = 10     -- yalms between ground-height samples
+local ROUTE_CAP     = 300    -- route estimate: ignore surfaces more than this above the higher end
+local PROFILE_CAP   = 600    -- straight-line flights: same, more generous (mountain ranges)
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
 local VERSION       = "1.8.0"
 
@@ -527,10 +529,19 @@ local function moveTo(x, y, z, fly)
     return false
 end
 
-local function floorY(x, z)
-    local fl = IPC.vnavmesh.PointOnFloor(Vector3(x, 1024, z), true, 5)
-    return fl and fl.Y or nil
+-- Ground height at x,z: the highest navmesh surface below `top`, preferring surfaces you
+-- can actually reach. vnav's map can contain unreachable surfaces far overhead (arches,
+-- overhangs, stray geometry; it differs per PC since vnav builds it locally), and a plain
+-- "highest floor" lookup would send us up to them.
+local function groundY(x, z, top, extent)
+    top, extent = top or 1024, extent or 5
+    local g = IPC.vnavmesh.PointOnFloor(Vector3(x, top, z), false, extent)
+    if not g then g = IPC.vnavmesh.PointOnFloor(Vector3(x, top, z), true, extent) end
+    return g and g.Y or nil
 end
+
+-- landing height at the flag (also used as the vnav destination)
+local function floorY(x, z) return groundY(x, z, 1024, 5) end
 
 -- Move to this leg's target. Never "/vnav flyflag" / "moveflag": those follow whatever
 -- flag is on the map now, which may already be the next one.
@@ -807,19 +818,40 @@ local function handle()
     -- like a cliff right next to the start, is climbed at ClimbSpeed) and may dive freely
     -- to the landing spot. Riding (no flying) just uses horizontal distance.
     local COST_STEP = 20
-    local flagFloor = IPC.vnavmesh.PointOnFloor(Vector3(target.x, 1024, target.z), true, 5)
-    local function routeTime(sx, sy, sz)
+    local flagY = floorY(target.x, target.z)
+    local function routeTime(sx, sy, sz, label)
         local h = dist(sx, sz, target.x, target.z)
-        if not Player.CanFly or not flagFloor then return h / speed, 0 end
+        if not Player.CanFly or not flagY then return h / speed, 0 end
         local n = math.max(1, math.ceil(h / COST_STEP))
         local step = h / n
-        local alt = { [0] = sy }
+        -- ground along the line, looked up from at most ROUTE_CAP above the higher end
+        local top = math.max(sy, flagY) + ROUTE_CAP
+        local g = {}
         for i = 1, n - 1 do
             local f = i / n
-            local g = IPC.vnavmesh.PointOnFloor(Vector3(sx + (target.x - sx) * f, 2048, sz + (target.z - sz) * f), true, 8)
-            alt[i] = g and (g.Y + CLEARANCE) or -1e9
+            g[i] = groundY(sx + (target.x - sx) * f, sz + (target.z - sz) * f, top, 8)
         end
-        alt[n] = flagFloor.Y
+        -- median of 3: a single odd sample (a pole, a gap) doesn't make a mountain or a pit
+        local alt = { [0] = sy }
+        for i = 1, n - 1 do
+            local a, b, c = g[i - 1] or g[i], g[i], g[i + 1] or g[i]
+            if b then
+                a, c = a or b, c or b
+                local m = math.max(math.min(a, b), math.min(math.max(a, b), c))
+                alt[i] = m + CLEARANCE
+            else
+                alt[i] = -1e9
+            end
+        end
+        alt[n] = flagY
+        if label and DEBUG then
+            local lo, hi, miss = math.huge, -math.huge, 0
+            for i = 1, n - 1 do
+                if g[i] then lo, hi = math.min(lo, g[i]), math.max(hi, g[i]) else miss = miss + 1 end
+            end
+            log(string.format("  ground %s: start Y=%.0f, flag Y=%.0f, along the way %s (%d samples, %d missing)",
+                label, sy, flagY, lo <= hi and string.format("%.0f..%.0f", lo, hi) or "n/a", n - 1, miss))
+        end
         for i = n - 1, 1, -1 do alt[i] = math.max(alt[i], alt[i + 1] - CLIMB_SLOPE * step) end
         local t, climb = 0, 0
         for i = 0, n - 1 do
@@ -835,7 +867,7 @@ local function handle()
         return t, climb
     end
 
-    local directTime, directClimb = routeTime(p.X, p.Y, p.Z)
+    local directTime, directClimb = routeTime(p.X, p.Y, p.Z, "direct")
     local bestTime, bestAeth = math.huge, nil            -- best teleport option
     -- attuned aetherytes, 0-based list; falls back to ipairs if indexing doesn't work
     local function aetherytes()
@@ -875,8 +907,7 @@ local function handle()
                 if ok and pos then
                     local ay = pos.Y
                     if ay == 0 then                          -- no height in the game data: use the ground there
-                        local g = IPC.vnavmesh.PointOnFloor(Vector3(pos.X, 2048, pos.Z), true, 8)
-                        if g then ay = g.Y end
+                        ay = groundY(pos.X, pos.Z, 1024, 8) or ay
                     end
                     local ft, climb = routeTime(pos.X, ay, pos.Z)
                     local t = TELEPORT_TIME + ft
@@ -1001,10 +1032,12 @@ local function handle()
             local STEP = PROFILE_STEP
             local n = math.max(1, math.floor(endS / STEP))
             local alt = {}
+            local fy = floorY(target.x, target.z) or p.Y
+            local top = math.max(p.Y, fy) + PROFILE_CAP
             for i = 0, n do
                 local s = i * STEP
-                local g = IPC.vnavmesh.PointOnFloor(Vector3(p.X + dx * s, 2048, p.Z + dz * s), true, 8)
-                alt[i] = (g and g.Y or -1e9) + CLEARANCE
+                local gy = groundY(p.X + dx * s, p.Z + dz * s, top, 8)
+                alt[i] = (gy or -1e9) + CLEARANCE
             end
             alt[0] = math.max(alt[0], p.Y)
             for i = n - 1, 0, -1 do alt[i] = math.max(alt[i], alt[i + 1] - CLIMB_SLOPE * STEP) end
@@ -1095,7 +1128,8 @@ local function handle()
             local lead = gaveUp and 0 or math.min(speed * PLAN_LEAD, math.max(0, rq - 50))
             local hx, hz = (target.x - q.X) / math.max(rq, 1), (target.z - q.Z) / math.max(rq, 1)
             local from = Vector3(q.X + hx * lead, q.Y, q.Z + hz * lead)
-            local floor = IPC.vnavmesh.PointOnFloor(Vector3(target.x, 1024, target.z), true, 5)
+            local fly_ = floorY(target.x, target.z)
+            local floor = fly_ and Vector3(target.x, fly_, target.z) or nil
 
             local switched = false
             local okT, task = false, nil
