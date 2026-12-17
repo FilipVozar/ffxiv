@@ -1,7 +1,7 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.8.0
+version: 1.8.1
 description: >-
   Hunt-train flag mover for A-rank trains. Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
@@ -37,31 +37,31 @@ configs:
     section: Route choice
     description: Learn your real teleport time and flying speed from your own trips.
   FlySpeed:
-    default: 13.0
-    type: float
-    min: 1.0
-    max: 40.0
+    default: 13
+    type: int
+    min: 1
+    max: 40
     section: Route choice
     description: Starting estimate of effective flying speed (yalms/s), used until learned.
   TeleportTime:
-    default: 12.0
-    type: float
-    min: 1.0
-    max: 60.0
+    default: 12
+    type: int
+    min: 1
+    max: 60
     section: Route choice
     description: Starting estimate of a teleport (cast + loading + navmesh ready, seconds), used until learned.
   RideSpeed:
-    default: 9.0
-    type: float
-    min: 1.0
-    max: 30.0
+    default: 9
+    type: int
+    min: 1
+    max: 30
     section: Route choice
     description: Ground mount speed (yalms/s) in zones where you can't fly.
   TeleportMargin:
-    default: 5.0
-    type: float
-    min: 0.0
-    max: 60.0
+    default: 5
+    type: int
+    min: 0
+    max: 60
     section: Route choice
     description: Seconds. Only teleport if it's estimated to be at least this much faster than flying directly.
   NewFlagMidLeg:
@@ -185,54 +185,54 @@ configs:
     section: Movement
     description: Stuck retries before handing over to vnavmesh pathfinding.
   PlanLead:
-    default: 3.0
-    type: float
-    min: 0.0
-    max: 10.0
+    default: 3
+    type: int
+    min: 0
+    max: 10
     section: Advanced
     description: Seconds. At hand-over, plan from where you'll be this far ahead so the new path starts in front of you.
-  ClimbSlope:
-    default: 1.0
-    type: float
-    min: 0.1
-    max: 5.0
+  ClimbAngle:
+    default: 45
+    type: int
+    min: 5
+    max: 80
     section: Advanced
-    description: Max climb on straight-line flights (yalms up per yalm forward; 1.0 = 45 degrees).
-  DescentSlope:
-    default: 0.3
-    type: float
-    min: 0.0
-    max: 5.0
+    description: Degrees. Steepest climb on straight-line flights and in route estimates.
+  DescentAngle:
+    default: 17
+    type: int
+    min: 0
+    max: 80
     section: Advanced
-    description: Max descent after a rise (yalms down per yalm forward).
+    description: Degrees. Steepest descent after a rise on straight-line flights.
   ClimbSpeed:
-    default: 6.0
-    type: float
-    min: 1.0
-    max: 30.0
+    default: 6
+    type: int
+    min: 1
+    max: 30
     section: Advanced
-    description: Yalms/s for climbing steeper than ClimbSlope (an estimate), used when comparing routes over cliffs and plateaus.
-  StuckWindow:
-    default: 0.6
-    type: float
-    min: 0.2
-    max: 5.0
+    description: Yalms/s for climbing steeper than ClimbAngle (an estimate), used when comparing routes over cliffs and plateaus.
+  StuckWindowMs:
+    default: 600
+    type: int
+    min: 200
+    max: 5000
     section: Advanced
-    description: Seconds of movement history used for stuck detection.
-  StuckRatio:
-    default: 0.35
-    type: float
-    min: 0.05
-    max: 1.0
+    description: Milliseconds of movement history used for stuck detection.
+  StuckPercent:
+    default: 35
+    type: int
+    min: 5
+    max: 100
     section: Advanced
-    description: Stuck if progress toward the flag is below this fraction of flying speed.
-  StuckGrace:
-    default: 1.0
-    type: float
-    min: 0.0
-    max: 5.0
+    description: Stuck if progress toward the flag is below this percentage of flying speed.
+  StuckGraceMs:
+    default: 1000
+    type: int
+    min: 0
+    max: 5000
     section: Advanced
-    description: Seconds ignored by stuck detection after starting a path or turning (acceleration).
+    description: Milliseconds ignored by stuck detection after starting a path or turning (acceleration).
 [[End Metadata]]
 --]=====]
 
@@ -266,7 +266,7 @@ local LEARN         = cfg("Learn", true)
 local FLY_SPEED     = cfg("FlySpeed", 13)
 local TELEPORT_TIME = cfg("TeleportTime", 12)
 local RIDE_SPEED    = cfg("RideSpeed", 9)
-local TP_MARGIN     = cfg("TeleportMargin", 5.0)
+local TP_MARGIN     = cfg("TeleportMargin", 5)
 local SWITCH_NOW    = cfg("NewFlagMidLeg", "Finish current mark") == "Switch immediately"
 local VISIBLE_RANGE = cfg("MarkVisibleRange", 40)
 local AETH_BLACKLIST = {}
@@ -293,12 +293,14 @@ local CLEARANCE     = cfg("Clearance", 20)
 local CLIMB_RETRY   = cfg("ClimbRetry", 40)
 local MAX_RETRIES   = cfg("MaxRetries", 2)
 local PLAN_LEAD     = cfg("PlanLead", 3)
-local CLIMB_SLOPE   = cfg("ClimbSlope", 1.0)
-local DESCENT_SLOPE = cfg("DescentSlope", 0.3)
-local CLIMB_SPEED   = cfg("ClimbSpeed", 6.0)
-local STUCK_WINDOW  = cfg("StuckWindow", 0.6)
-local STUCK_RATIO   = cfg("StuckRatio", 0.35)
-local STUCK_GRACE   = cfg("StuckGrace", 1.0)
+-- angles are configured in degrees (whole numbers parse the same in every Windows locale;
+-- "1.0" would be read as 10 where the dot is a thousands separator)
+local CLIMB_SLOPE   = math.tan(math.rad(cfg("ClimbAngle", 45)))
+local DESCENT_SLOPE = math.tan(math.rad(cfg("DescentAngle", 17)))
+local CLIMB_SPEED   = cfg("ClimbSpeed", 6)
+local STUCK_WINDOW  = cfg("StuckWindowMs", 600) / 1000
+local STUCK_RATIO   = cfg("StuckPercent", 35) / 100
+local STUCK_GRACE   = cfg("StuckGraceMs", 1000) / 1000
 
 local ZONE_WAIT     = 900    -- seconds to wait to arrive in the flag's zone before giving up
 local NAV_CHECK_TIMEOUT = 8  -- seconds to wait for the navmesh to match where we stand
@@ -306,7 +308,7 @@ local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local ROUTE_CAP     = 300    -- route estimate: ignore surfaces more than this above the higher end
 local PROFILE_CAP   = 600    -- straight-line flights: same, more generous (mountain ranges)
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.8.0"
+local VERSION       = "1.8.1"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"
@@ -356,7 +358,7 @@ local function writeNums(path, ...)
     local f = io.open(path, "w")
     if not f then return end
     local parts = {}
-    for i, v in ipairs({...}) do parts[i] = string.format("%.3f", v) end
+    for i, v in ipairs({...}) do parts[i] = (string.format("%.3f", v):gsub(",", ".")) end
     f:write(table.concat(parts, " "))
     f:close()
 end
@@ -856,6 +858,18 @@ local function handle()
             local f = i / n
             g[i] = groundY(sx + (target.x - sx) * f, sz + (target.z - sz) * f, top, 8)
         end
+        -- no ground found (water, gaps in the mesh): fill in from the nearest samples
+        -- either side instead of treating it as a pit
+        local known = { [0] = sy - CLEARANCE, [n] = flagY - CLEARANCE }
+        for i = 1, n - 1 do known[i] = g[i] end
+        for i = 1, n - 1 do
+            if not g[i] then
+                local a, b = i - 1, i + 1
+                while not known[a] do a = a - 1 end
+                while not known[b] do b = b + 1 end
+                g[i] = known[a] + (known[b] - known[a]) * (i - a) / (b - a)
+            end
+        end
         -- median of 3: a single odd sample (a pole, a gap) doesn't make a mountain or a pit
         local alt = { [0] = sy }
         for i = 1, n - 1 do
@@ -872,7 +886,7 @@ local function handle()
         if label and DEBUG then
             local lo, hi, miss = math.huge, -math.huge, 0
             for i = 1, n - 1 do
-                if g[i] then lo, hi = math.min(lo, g[i]), math.max(hi, g[i]) else miss = miss + 1 end
+                if known[i] then lo, hi = math.min(lo, known[i]), math.max(hi, known[i]) else miss = miss + 1 end
             end
             log(string.format("  ground %s: start Y=%.0f, flag Y=%.0f, along the way %s (%d samples, %d missing)",
                 label, sy, flagY, lo <= hi and string.format("%.0f..%.0f", lo, hi) or "n/a", n - 1, miss))
@@ -1063,10 +1077,20 @@ local function handle()
             local alt = {}
             local fy = floorY(target.x, target.z) or p.Y
             local top = math.max(p.Y, fy) + PROFILE_CAP
+            local gs = {}
             for i = 0, n do
                 local s = i * STEP
-                local gy = groundY(p.X + dx * s, p.Z + dz * s, top, 8)
-                alt[i] = (gy or -1e9) + CLEARANCE
+                gs[i] = groundY(p.X + dx * s, p.Z + dz * s, top, 8)
+            end
+            gs[0] = gs[0] or p.Y
+            for i = 0, n do
+                if not gs[i] then                                 -- no ground found: fill in from neighbours
+                    local a, b = i - 1, i + 1
+                    while not gs[a] do a = a - 1 end
+                    while b <= n and not gs[b] do b = b + 1 end
+                    gs[i] = (b <= n) and (gs[a] + (gs[b] - gs[a]) * (i - a) / (b - a)) or gs[a]
+                end
+                alt[i] = gs[i] + CLEARANCE
             end
             alt[0] = math.max(alt[0], p.Y)
             for i = n - 1, 0, -1 do alt[i] = math.max(alt[i], alt[i + 1] - CLIMB_SLOPE * STEP) end

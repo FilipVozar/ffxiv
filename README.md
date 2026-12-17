@@ -61,7 +61,7 @@ SND checks GitHub for a newer commit of the file when it loads (game start or pl
 | BossMod | FightTimeout | 600 s | Turns BossMod off if the kill takes longer than this |
 | Movement | Mount / WalkOnly / NavRange | Roulette / 40 y / 800 y | Mount to use, walk-only distance, distance below which vnavmesh plans the route |
 | Movement | Clearance / ClimbRetry / MaxRetries | 20 y / 40 y / 2 | Straight-line flight height and wall recovery |
-| Advanced | PlanLead, ClimbSlope, ClimbSpeed, DescentSlope, Stuck* | | Fine-tuning for straight-line flights |
+| Advanced | PlanLead, ClimbAngle, ClimbSpeed, DescentAngle, StuckWindowMs, StuckPercent, StuckGraceMs | | Fine-tuning for straight-line flights |
 
 Learned timings are stored in `%TEMP%\snd_hunt_learned.txt`. Delete that file to start learning again from the defaults.
 

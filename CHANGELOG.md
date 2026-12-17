@@ -2,6 +2,16 @@
 
 ## HuntFlag
 
+### 1.8.1
+- Fixed: on Windows set to a region that uses a decimal comma (e.g. Brazilian Portuguese), SND read decimal settings with the dot as a thousands separator, so `ClimbSlope` 1.0 became 10, `TeleportTime` 12.0 became 120, and so on. That caused absurd climb estimates and route choices. All settings are now whole numbers. Those whose unit changed were renamed, so saved values don't carry over:
+  - `ClimbSlope` → `ClimbAngle` (degrees, 45)
+  - `DescentSlope` → `DescentAngle` (17)
+  - `StuckWindow` → `StuckWindowMs` (600)
+  - `StuckRatio` → `StuckPercent` (35)
+  - `StuckGrace` → `StuckGraceMs` (1000)
+- Fixed: where no ground is found along a route (water, gaps in vnavmesh's map), the height is filled in from the neighbouring samples instead of being treated as a pit.
+- The learned-timings and last-flag files always use a dot as the decimal separator.
+
 ### 1.8.0
 - A new flag while you're still travelling to the current mark no longer drops it (conductors often post the next train's location before the last mark is dead). The macro finishes the current mark, then goes to the new flag, which is kept even if the conductor re-posts the current mark in between. It moves on early only if:
   - you're at the current flag and its mark isn't there (already killed),
