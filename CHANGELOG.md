@@ -2,6 +2,13 @@
 
 ## HuntFlag
 
+### 1.9.1
+- No more flying back at the 800y hand-over. vnavmesh plans from where you were when the macro asked and then follows the route from its first point. Meanwhile you kept flying, so you went back to it. Hand-over routes are now joined where you are, never behind you.
+- At 800y, a finished background route within 100y is used directly (no new vnavmesh query). If it's further away, the macro plans afresh as before and keeps the background route as a fallback if that fails.
+- The hand-over waits for its route up to 45s (was 15s; a new query would only queue behind it anyway).
+- If everything fails, the macro stops before letting vnavmesh plan from your position, so it doesn't fly on and come back.
+- Debug says why a hand-over failed (no route found, timed out, error).
+
 ### 1.9.0
 - Long flights (over `NavRange`): besides starting immediately on the straight line, the macro now asks vnavmesh to plan the whole route in the background at the same moment. Walls, trenches and ceilings (e.g. The Tempest) are handled by the real route; the straight line and climb-and-retry are a head start and a fallback.
   - When the plan is ready, the macro switches onto it right away only if it's close by and ahead (within 50y). Otherwise it stays on the straight line and keeps the route in reserve: it switches onto it at the first wall instead of climbing, or at the end of the straight line. vnavmesh's routes avoid climbing, so they sometimes go around hills you'd simply fly over.
