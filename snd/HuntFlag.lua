@@ -1,7 +1,7 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.8.2
+version: 1.9.0
 description: >-
   Hunt-train flag mover for A-rank trains. Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
@@ -191,6 +191,18 @@ configs:
     max: 10
     section: Advanced
     description: Seconds. At hand-over, plan from where you'll be this far ahead so the new path starts in front of you.
+  PlanAhead:
+    default: true
+    type: bool
+    section: Movement
+    description: On flights longer than NavRange, start flying straight right away and plan the whole route with vnav in the background; switch onto the planned route when it's ready.
+  PlanMaxSeconds:
+    default: 30
+    type: int
+    min: 5
+    max: 120
+    section: Advanced
+    description: Seconds after which the macro mentions that the background route plan is still running (it keeps waiting for it; vnav can't be asked for another route until it's done).
   ClimbAngle:
     default: 45
     type: int
@@ -293,6 +305,11 @@ local CLEARANCE     = cfg("Clearance", 20)
 local CLIMB_RETRY   = cfg("ClimbRetry", 40)
 local MAX_RETRIES   = cfg("MaxRetries", 2)
 local PLAN_LEAD     = cfg("PlanLeadSeconds", 3)
+local PLAN_AHEAD    = cfg("PlanAhead", true)
+local PLAN_MAX      = cfg("PlanMaxSeconds", 30)
+local JOIN_SLACK    = 1.5    -- join search: route length up to 1.5x the distance flown + 150y
+local JOIN_NEAR     = 50     -- join a finished plan right away only if it's this close (and ahead)
+local PARTIAL_SEG   = 80     -- a plan's last segment longer than this = partial route (vnav gave up)
 -- angles are configured in degrees (whole numbers parse the same in every Windows locale;
 -- "1.0" would be read as 10 where the dot is a thousands separator)
 local CLIMB_SLOPE   = math.tan(math.rad(cfg("ClimbAngle", 45)))
@@ -308,7 +325,7 @@ local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local ROUTE_CAP     = 300    -- route estimate: ignore surfaces more than this above the higher end
 local PROFILE_CAP   = 600    -- straight-line flights: same, more generous (mountain ranges)
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.8.2"
+local VERSION       = "1.9.0"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"
@@ -1122,95 +1139,353 @@ local function handle()
             for i = 0, n do peak = math.max(peak, alt[i]) end
             log(string.format("%.0fy, terrain-following flight (start Y=%.0f, peak Y=%.0f)", d, p.Y, peak))
 
+            -- Background plan: right away, ask vnav to plan the whole route (plan only, it
+            -- doesn't move us). We keep flying the straight line meanwhile. vnav runs one
+            -- query at a time and SND can't cancel one, so while it's pending we never start
+            -- another query (it would only finish after this one): we keep waiting for it.
+            -- When it's ready we switch onto it only if that helps: right away if the
+            -- straight line is in trouble or the route is close by and ahead of us;
+            -- otherwise it's kept in reserve for the first wall, or for the hand-over.
+            local flagFloorY = floorY(target.x, target.z)
+            local plan = { state = "none", start = now() }      -- none | pending | ready | joined | failed
+            if PLAN_AHEAD and flagFloorY then
+                local okT, task = pcall(function()
+                    return IPC.vnavmesh.Pathfind(Vector3(p.X, p.Y, p.Z), Vector3(target.x, flagFloorY, target.z), true)
+                end)
+                if okT and task then
+                    plan.task, plan.state = task, "pending"
+                    log("planning the full route in the background")
+                end
+            end
+            local traveled = 0                                  -- along our line since the start
+
+            -- read a List<Vector3> from vnav into a Lua table (three ways, in case one
+            -- doesn't work through SND's Lua bridge; all 0-based)
+            local function readPoints(list)
+                local okN, n = pcall(function() return list.Count end)
+                if not okN or not n or n < 1 then return nil end
+                local arr
+                local getters = {
+                    { "indexer", function(i) return list[i] end },
+                    { "get_Item", function(i) return list:get_Item(i) end },
+                    { "array", function(i) arr = arr or list:ToArray(); return arr[i] end },
+                }
+                for _, g in ipairs(getters) do
+                    local pts, ok = {}, true
+                    for i = 0, n - 1 do
+                        local okV, v = pcall(g[2], i)
+                        if not okV or v == nil then ok = false break end
+                        local okX, pt = pcall(function() return { x = v.X, y = v.Y, z = v.Z } end)
+                        if not okX or type(pt.x) ~= "number" then ok = false break end
+                        pts[#pts + 1] = pt
+                    end
+                    if ok then return pts, g[1] end
+                end
+                return nil
+            end
+
+            local function d3(a, b) return math.sqrt((a.x - b.x)^2 + (a.y - b.y)^2 + (a.z - b.z)^2) end
+
+            -- Where would we join the route? The closest point to us, searched only in the
+            -- first part of it (path length up to JOIN_SLACK x how far we've come + 150y) so a
+            -- detour that loops back past us on the other side of a wall isn't skipped. Then
+            -- merge forward: aim at a point further along the route (at least 20y, or as far
+            -- as we are from it) so we turn in at a shallow angle instead of hopping sideways.
+            local planJoin
+            function planJoin(blocked)
+                local pts = plan.pts
+                local q = Entity.Player.Position
+                local me = { x = q.X, y = q.Y, z = q.Z }
+                local limit = traveled * JOIN_SLACK + 150
+                local meAlong = along(me.x, me.z)
+                local bestD, bestJ, bestC = math.huge, 1, pts[1]
+                local cum = 0
+                for j = 1, math.max(1, #pts - 1) do
+                    local a, b = pts[j], pts[j + 1] or pts[j]
+                    local vx, vy, vz = b.x - a.x, b.y - a.y, b.z - a.z
+                    local len2 = vx * vx + vy * vy + vz * vz
+                    local t = 0
+                    if len2 > 0 then
+                        t = ((me.x - a.x) * vx + (me.y - a.y) * vy + (me.z - a.z) * vz) / len2
+                        t = math.max(0, math.min(1, t))
+                    end
+                    local c = { x = a.x + vx * t, y = a.y + vy * t, z = a.z + vz * t }
+                    local dd = d3(me, c)
+                    -- when we're stuck, a route point further along our line than us is most
+                    -- likely on the other side of whatever stopped us: don't aim straight at it
+                    local acceptable = not blocked or along(c.x, c.z) <= meAlong + 20
+                    if acceptable and dd <= bestD then bestD, bestJ, bestC = dd, j, c end
+                    cum = cum + math.sqrt(len2)
+                    if cum > limit then break end
+                end
+                if bestD == math.huge then return planJoin(false) end
+                -- merge point: when we're already close to the route, aim a bit further along the
+                -- same segment (never past its end: the route may turn there to get around
+                -- something) so we turn in at a shallow angle; when we're further off, go
+                -- straight to the closest point.
+                local merge, from = bestC, bestJ + 1
+                local nxt = pts[bestJ + 1]
+                if nxt and bestD < JOIN_NEAR then
+                    local segLeft = d3(bestC, nxt)
+                    local lead = math.min(math.max(20, bestD), segLeft - 1)
+                    if lead > 1 then
+                        local f = lead / segLeft
+                        merge = { x = bestC.x + (nxt.x - bestC.x) * f, y = bestC.y + (nxt.y - bestC.y) * f,
+                                  z = bestC.z + (nxt.z - bestC.z) * f }
+                    else
+                        merge = nil
+                    end
+                elseif nxt and d3(bestC, nxt) < 3 then
+                    merge = nil
+                end
+                return {
+                    dist = bestD, skipped = bestJ,
+                    ahead = along(bestC.x, bestC.z) >= meAlong - 5,
+                    merge = merge, from = from,         -- send: merge (if any), then pts[from..]
+                }
+            end
+
+            local function sendJoin(j)
+                local pts = plan.pts
+                local list, added = ListV3(), 0
+                -- a straight jump to the route (MoveTo has no collision avoidance): if the ground
+                -- along it is higher than the jump, go over it
+                local first = j.merge or pts[j.from]
+                local q = Entity.Player.Position
+                local jl = first and dist(q.X, q.Z, first.x, first.z) or 0
+                if jl > 30 then
+                    local top, high = math.max(q.Y, first.y) + ROUTE_CAP, nil
+                    for s = 15, jl - 10, 15 do
+                        local f = s / jl
+                        local gy = groundY(q.X + (first.x - q.X) * f, q.Z + (first.z - q.Z) * f, top, 5)
+                        if gy and gy > q.Y + (first.y - q.Y) * f - CLEARANCE / 2 then high = math.max(high or gy, gy) end
+                    end
+                    if high then
+                        local cy = high + CLEARANCE
+                        list:Add(Vector3(q.X, cy, q.Z))
+                        list:Add(Vector3(first.x, math.max(cy, first.y), first.z))
+                        log(string.format("going over Y=%.0f to reach the route", high))
+                    end
+                end
+                if j.merge then list:Add(Vector3(j.merge.x, j.merge.y, j.merge.z)); added = added + 1 end
+                for k = j.from, #pts do list:Add(Vector3(pts[k].x, pts[k].y, pts[k].z)); added = added + 1 end
+                if added == 0 then list:Add(Vector3(pts[#pts].x, pts[#pts].y, pts[#pts].z)) end
+                waitNoPathfind()
+                IPC.vnavmesh.MoveTo(list, true)
+                plan.state = "joined"
+                log(string.format("switched onto the planned route %.0fy from you (skipped %d of %d waypoints%s)",
+                    j.dist, j.skipped, #pts, plan.partial and ", route is partial" or ""))
+            end
+
+            -- join if forced (straight line in trouble) or if it's close by and ahead of us
+            local function tryJoin(force, blocked)
+                if plan.state ~= "ready" then return false end
+                local j = planJoin(blocked)
+                local pts = plan.pts
+                if plan.partial and j.from >= #pts and not j.merge and not j.ahead then
+                    plan.state = "unused"
+                    log("planned route is partial and ends behind you, not using it")
+                    return false
+                end
+                if force or (j.dist < JOIN_NEAR and j.ahead) then sendJoin(j) return true end
+                if not plan.reserveLogged then
+                    plan.reserveLogged = true
+                    log(string.format("planned route is %.0fy %s; staying on the straight line, keeping it in reserve",
+                        j.dist, j.ahead and "away" or "away and behind"))
+                end
+                return false
+            end
+
+            -- check the background plan; when it's done, read it (it isn't joined here)
+            local function pollPlan()
+                if plan.state ~= "pending" then return end
+                local okC, done = pcall(function() return plan.task.IsCompleted end)
+                if not okC then plan.state = "failed"; log("background plan: lost track of it") return end
+                if not done then
+                    if now() - plan.start > PLAN_MAX and not plan.slowLogged then
+                        plan.slowLogged = true
+                        log(string.format("background plan still running after %.0fs, still waiting for it", PLAN_MAX))
+                    end
+                    return
+                end
+                local okR, path = pcall(function() return plan.task.Result end)
+                local okN, cnt = pcall(function() return path.Count end)
+                if not okR or not okN or not cnt or cnt == 0 then
+                    plan.state = "failed"
+                    log("background plan failed (no route found)")
+                    return
+                end
+                local pts, how = readPoints(path)
+                if not pts then plan.state = "failed"; log("background plan: couldn't read the route") return end
+                -- vnav appends the destination even when its search gave up early: the last
+                -- segment then cuts straight through terrain. If the ground along a long last
+                -- segment is above it, drop it; finish() re-paths from there.
+                if #pts >= 2 and d3(pts[#pts], pts[#pts - 1]) > PARTIAL_SEG then
+                    local a, b = pts[#pts - 1], pts[#pts]
+                    local len = d3(a, b)
+                    local top = math.max(a.y, b.y) + ROUTE_CAP
+                    for s = 20, len - 20, 20 do
+                        local f = s / len
+                        local gy = groundY(a.x + (b.x - a.x) * f, a.z + (b.z - a.z) * f, top, 5)
+                        if gy and gy > a.y + (b.y - a.y) * f + 3 then
+                            plan.partial = true
+                            pts[#pts] = nil
+                            break
+                        end
+                    end
+                end
+                if plan.partial and #pts < 2 then
+                    plan.state = "failed"
+                    log("background plan only reached a straight line through terrain, not using it")
+                    return
+                end
+                plan.pts, plan.state = pts, "ready"
+                log(string.format("planned route ready after %.1fs (%d waypoints, read via %s)%s",
+                    now() - plan.start, #pts, how, plan.partial and ", partial: ends short of the flag" or ""))
+            end
+
             -- Stuck detection over a short sliding window:
             --  * below the profile (climbing): stuck if we're barely moving at all
             --  * on the profile: stuck if progress toward the flag < STUCK_RATIO of flying speed
-            -- On stuck: climb CLIMB_RETRY right here, raise the rest of the profile by the
-            -- same amount, and continue. After MAX_RETRIES, hand over to vnav pathfinding.
+            -- On stuck: switch onto the planned route if we have it; otherwise climb
+            -- CLIMB_RETRY right here, raise the rest of the profile by the same amount, and
+            -- continue. After MAX_RETRIES: wait for the plan if it's still coming, otherwise
+            -- hand over to vnav pathfinding.
             local hist, retries, climbing, gaveUp = {}, 0, false, false
             local graceUntil = now() + STUCK_GRACE
+            local directSent = false
             while true do
                 yield(POLL)
                 if superseded() or legInterrupted() then return end
+                pollPlan()
+                if tryJoin(gaveUp, gaveUp) then break end
+                local state = plan.state
                 local t, q = now(), Entity.Player.Position
+                traveled = math.max(traveled, along(q.X, q.Z))
                 local r = dist(q.X, q.Z, target.x, target.z)
-                if r <= NAV_RANGE or (not IPC.vnavmesh.IsRunning() and not IPC.vnavmesh.PathfindInProgress()) then break end
-                local nowClimbing = q.Y < altAt(along(q.X, q.Z)) - 8
-                if nowClimbing ~= climbing then                  -- switching between climbing and cruising:
-                    climbing, hist = nowClimbing, {}              -- restart the window and allow for the turn
-                    graceUntil = math.max(graceUntil, t + STUCK_GRACE)
-                end
+                local idle = not IPC.vnavmesh.IsRunning() and not IPC.vnavmesh.PathfindInProgress()
 
-                hist[#hist + 1] = { t = t, x = q.X, y = q.Y, z = q.Z, r = r }
-                while #hist > 1 and t - hist[1].t > STUCK_WINDOW do table.remove(hist, 1) end
-                local o = hist[1]
-                if t >= graceUntil and t - o.t >= STUCK_WINDOW * 0.8 then
-                    local span = t - o.t
-                    local stuck
-                    if climbing then
-                        local moved = math.sqrt((q.X - o.x)^2 + (q.Y - o.y)^2 + (q.Z - o.z)^2)
-                        stuck = moved < 1.5 * span
-                    else
-                        stuck = (o.r - r) < STUCK_RATIO * FLY_SPEED * span
-                    end
-                    if stuck then
-                        if retries >= MAX_RETRIES then
-                            log("still stuck, handing over to vnav")
-                            gaveUp = true
-                            break
-                        end
-                        retries = retries + 1
-                        extra = extra + CLIMB_RETRY
-                        log(string.format("stuck at Y=%.0f, climbing %dy and raising the route (%d/%d)", q.Y, CLIMB_RETRY, retries, MAX_RETRIES))
-                        sendPath(q, true)
-                        hist, graceUntil = {}, now() + STUCK_GRACE
-                    end
-                end
-            end
-
-            -- Hand-over to vnavmesh. Plan from a point PLAN_LEAD seconds ahead on our line,
-            -- keep flying straight while it plans, then switch to the finished path.
-            -- If anything about that fails, fall back to a plain vnav path to the flag.
-            local q = Entity.Player.Position
-            local speed = FLY_SPEED * 1.4                      -- effective -> rough raw speed
-            if #hist >= 2 then
-                local o, n = hist[1], hist[#hist]
-                if n.t > o.t then speed = math.max(5, dist(o.x, o.z, n.x, n.z) / (n.t - o.t)) end
-            end
-            local rq = dist(q.X, q.Z, target.x, target.z)
-            local lead = gaveUp and 0 or math.min(speed * PLAN_LEAD, math.max(0, rq - 50))
-            local hx, hz = (target.x - q.X) / math.max(rq, 1), (target.z - q.Z) / math.max(rq, 1)
-            local from = Vector3(q.X + hx * lead, q.Y, q.Z + hz * lead)
-            local fly_ = floorY(target.x, target.z)
-            local floor = fly_ and Vector3(target.x, fly_, target.z) or nil
-
-            local switched = false
-            local okT, task = false, nil
-            if floor then
-                okT, task = pcall(function() return IPC.vnavmesh.Pathfind(from, floor, true) end)
-            end
-            if okT and task then
-                local t0 = now()
-                for _ = 1, 150 do                                -- up to ~15 s
-                    if superseded() or legInterrupted() then return end
-                    local okC, done = pcall(function() return task.IsCompleted end)
-                    if not okC then break end
-                    if done then
-                        local okR, path = pcall(function() return task.Result end)
-                        if okR and path and path.Count > 0 then
-                            waitNoPathfind()                     -- a pending SimpleMove would override it
-                            IPC.vnavmesh.MoveTo(path, true)
-                            switched = true
-                            log(string.format("vnav path ready in %.1fs (planned %.0fy ahead)", now() - t0, lead))
-                        end
+                if state == "pending" then
+                    if r < 40 and (idle or r < 10) then break end   -- made it without the plan
+                    if now() - plan.start > math.max(90, PLAN_MAX * 3) and (idle or gaveUp) then
+                        plan.state = "failed"
+                        log("giving up on the background plan")
                         break
                     end
-                    yield(POLL)
+                    if idle and not directSent then
+                        -- straight line done (or stopped) while the plan is still coming: head
+                        -- for the flag directly (no query) and keep waiting for the plan
+                        directSent = true
+                        local list = ListV3()
+                        list:Add(Vector3(target.x, flagFloorY or q.Y, target.z))
+                        IPC.vnavmesh.MoveTo(list, true)
+                        log("straight line done, heading for the flag while the route is planned")
+                    end
+                elseif state == "ready" then
+                    if idle then tryJoin(true) break end
+                    if r <= NAV_RANGE then
+                        if not tryJoin(false) then plan.state = "unused" end
+                        break
+                    end
+                else                                            -- none / failed / unused
+                    if r <= NAV_RANGE or idle or gaveUp then break end
+                end
+
+                -- keep flying straight, keep recovering from walls
+                if not gaveUp and not idle then
+                    local nowClimbing = q.Y < altAt(along(q.X, q.Z)) - 8
+                    if nowClimbing ~= climbing then              -- switching between climbing and cruising:
+                        climbing, hist = nowClimbing, {}          -- restart the window and allow for the turn
+                        graceUntil = math.max(graceUntil, t + STUCK_GRACE)
+                    end
+
+                    hist[#hist + 1] = { t = t, x = q.X, y = q.Y, z = q.Z, r = r }
+                    while #hist > 1 and t - hist[1].t > STUCK_WINDOW do table.remove(hist, 1) end
+                    local o = hist[1]
+                    if t >= graceUntil and t - o.t >= STUCK_WINDOW * 0.8 then
+                        local span = t - o.t
+                        local stuck
+                        if climbing then
+                            local moved = math.sqrt((q.X - o.x)^2 + (q.Y - o.y)^2 + (q.Z - o.z)^2)
+                            stuck = moved < 1.5 * span
+                        else
+                            stuck = (o.r - r) < STUCK_RATIO * FLY_SPEED * span
+                        end
+                        if stuck then
+                            if plan.state == "ready" then
+                                log("stuck, switching onto the planned route")
+                                tryJoin(true, true)
+                                break
+                            elseif retries >= MAX_RETRIES then
+                                gaveUp = true
+                                log(plan.state == "pending" and "still stuck, waiting for the planned route" or "still stuck, handing over to vnav")
+                            else
+                                retries = retries + 1
+                                extra = extra + CLIMB_RETRY
+                                log(string.format("stuck at Y=%.0f, climbing %dy and raising the route (%d/%d)", q.Y, CLIMB_RETRY, retries, MAX_RETRIES))
+                                if along(q.X, q.Z) >= endS - 5 then
+                                    local list, cy = ListV3(), q.Y + CLIMB_RETRY
+                                    list:Add(Vector3(q.X, cy, q.Z))
+                                    list:Add(Vector3(target.x, cy, target.z))
+                                    list:Add(Vector3(target.x, flagFloorY or q.Y, target.z))
+                                    IPC.vnavmesh.MoveTo(list, true)
+                                else
+                                    sendPath(q, true)
+                                end
+                                hist, graceUntil = {}, now() + STUCK_GRACE
+                            end
+                        end
+                    end
                 end
             end
-            if not switched then
-                log("planned hand-over failed, letting vnav plan from here")
-                goTarget(true)
+
+            local nearFlag = dist(Entity.Player.Position.X, Entity.Player.Position.Z, target.x, target.z) < 40
+            local headingIn = directSent and (IPC.vnavmesh.IsRunning() or IPC.vnavmesh.PathfindInProgress())
+            if plan.state ~= "joined" and plan.state ~= "pending" and not nearFlag and not headingIn then
+                -- No usable background plan: hand over the old way. Plan from a point
+                -- PLAN_LEAD seconds ahead on our line, keep flying straight while it plans,
+                -- then switch to the finished path; if that fails too, a plain vnav path.
+                local q = Entity.Player.Position
+                local speed = FLY_SPEED * 1.4                  -- effective -> rough raw speed
+                if #hist >= 2 then
+                    local o, nh = hist[1], hist[#hist]
+                    if nh.t > o.t then speed = math.max(5, dist(o.x, o.z, nh.x, nh.z) / (nh.t - o.t)) end
+                end
+                local rq = dist(q.X, q.Z, target.x, target.z)
+                local lead = gaveUp and 0 or math.min(speed * PLAN_LEAD, math.max(0, rq - 50))
+                local hx, hz = (target.x - q.X) / math.max(rq, 1), (target.z - q.Z) / math.max(rq, 1)
+                local from = Vector3(q.X + hx * lead, q.Y, q.Z + hz * lead)
+                local floor = flagFloorY and Vector3(target.x, flagFloorY, target.z) or nil
+
+                local switched = false
+                local okT, task = false, nil
+                if floor then
+                    okT, task = pcall(function() return IPC.vnavmesh.Pathfind(from, floor, true) end)
+                end
+                if okT and task then
+                    local t0 = now()
+                    for _ = 1, 150 do                            -- up to ~15 s
+                        if superseded() or legInterrupted() then return end
+                        local okC, done = pcall(function() return task.IsCompleted end)
+                        if not okC then break end
+                        if done then
+                            local okR, path = pcall(function() return task.Result end)
+                            local okN, cnt = pcall(function() return path.Count end)
+                            if okR and okN and cnt and cnt > 0 then
+                                waitNoPathfind()                 -- a pending SimpleMove would override it
+                                IPC.vnavmesh.MoveTo(path, true)
+                                switched = true
+                                log(string.format("vnav path ready in %.1fs (planned %.0fy ahead)", now() - t0, lead))
+                            end
+                            break
+                        end
+                        yield(POLL)
+                    end
+                end
+                if not switched then
+                    log("planned hand-over failed, letting vnav plan from here")
+                    goTarget(true)
+                end
             end
         end
     end

@@ -2,6 +2,17 @@
 
 ## HuntFlag
 
+### 1.9.0
+- Long flights (over `NavRange`): besides starting immediately on the straight line, the macro now asks vnavmesh to plan the whole route in the background at the same moment. Walls, trenches and ceilings (e.g. The Tempest) are handled by the real route; the straight line and climb-and-retry are a head start and a fallback.
+  - When the plan is ready, the macro switches onto it right away only if it's close by and ahead (within 50y). Otherwise it stays on the straight line and keeps the route in reserve: it switches onto it at the first wall instead of climbing, or at the end of the straight line. vnavmesh's routes avoid climbing, so they sometimes go around hills you'd simply fly over.
+  - If the jump onto the route would cross higher ground, it goes over it first.
+  - It joins at a shallow angle a bit further along the route, not with a sideways hop. When stuck, it never joins at a route point past the obstacle; it also only searches the first part of the route, so a detour that loops back past you is not skipped.
+  - vnavmesh handles one route at a time and SND can't cancel one, so the macro never asks for a second route while the plan is still running. It keeps waiting for it (also when stuck, or when the straight line ends: it then heads for the flag directly). After `PlanMaxSeconds` it notes in debug that it's still waiting; after 3× that (at least 90 s), if it is stuck or has stopped, it gives up on the plan and uses the old hand-over.
+  - If vnavmesh's search gave up early, its route ends with a straight segment through terrain. The macro detects that and drops the segment; the last part is re-planned near the flag.
+  - If the plan fails or can't be read, the previous behaviour applies: hand-over at `NavRange`.
+  - New settings: `PlanAhead` (on) and `PlanMaxSeconds`.
+  - Debug shows how long planning took, whether and where the macro joined the route, and how the route was read ("read via …").
+
 ### 1.8.2
 - Fixed: SND's settings panel crashed after updating to 1.8.1 ("The input string '13.0' was not in a correct format"). SND had carried over saved decimal values into settings that are now whole numbers. Those settings are renamed so old values aren't carried over:
   - `FlySpeed` → `FlySpeedEstimate`
