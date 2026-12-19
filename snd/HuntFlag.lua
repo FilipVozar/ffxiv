@@ -1,9 +1,9 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.9.1
+version: 1.10.0
 description: >-
-  Hunt-train flag mover for A-rank trains. Waits until you're on the flag's map,
+  Hunt-train flag mover for A-rank trains (and, with no flag, follows your focus target, e.g. for FATEs). Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
   aetheryte on the same map first), targets the A rank at the flag, and turns
   BossMod on for the fight and off afterwards. Ignores repeated announcements
@@ -245,6 +245,23 @@ configs:
     max: 5000
     section: Advanced
     description: Milliseconds ignored by stuck detection after starting a path or turning (acceleration).
+  FollowFocusTarget:
+    default: true
+    type: bool
+    section: Follow
+    description: With no new flag, follow your focus target (set it with /focustarget on a party member) and fight alongside them, e.g. for FATEs. A new flag takes over; after the hunt it follows again. Stop with /snd stop.
+  FollowDistance:
+    default: 10
+    type: int
+    min: 3
+    max: 50
+    section: Follow
+    description: Yalms. Stop this close to the one you follow.
+  FateLevelSync:
+    default: true
+    type: bool
+    section: Follow
+    description: While following, level sync (/lsync on) in a FATE that's below your level when the fighting starts.
 [[End Metadata]]
 --]=====]
 
@@ -307,6 +324,9 @@ local MAX_RETRIES   = cfg("MaxRetries", 2)
 local PLAN_LEAD     = cfg("PlanLeadSeconds", 3)
 local PLAN_AHEAD    = cfg("PlanAhead", true)
 local PLAN_MAX      = cfg("PlanMaxSeconds", 30)
+local FOLLOW        = cfg("FollowFocusTarget", true)
+local FOLLOW_DIST   = cfg("FollowDistance", 10)
+local FATE_SYNC     = cfg("FateLevelSync", true)
 local JOIN_SLACK    = 1.5    -- join search: route length up to 1.5x the distance flown + 150y
 local JOIN_NEAR     = 50     -- join a finished plan right away only if it's this close (and ahead)
 local JOIN_FAR      = 100    -- at NavRange, use the finished plan instead of a new query if this close
@@ -326,13 +346,14 @@ local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local ROUTE_CAP     = 300    -- route estimate: ignore surfaces more than this above the higher end
 local PROFILE_CAP   = 600    -- straight-line flights: same, more generous (mountain ranges)
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.9.1"
+local VERSION       = "1.10.0"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"
 local DIR = os.getenv("TEMP") or os.getenv("TMP") or "."
 local STATE_FILE = DIR .. "/snd_hunt_lastflag.txt"   -- current flag + heartbeat while the run works on it
 local LEARN_FILE = DIR .. "/snd_hunt_learned.txt"
+local FOLLOW_FILE = DIR .. "/snd_hunt_follow.txt"   -- name of the last one followed
 -- .NET types must have their assembly loaded before import_type can find them.
 -- Stopwatch, List<T> and Vector3 all live in System.Private.CoreLib.
 local function importType(name)
@@ -399,6 +420,34 @@ local function waitNoPathfind()
     end
 end
 
+-- List<Vector3> for vnav MoveTo
+local ListV3 = importType("System.Collections.Generic.List`1[System.Numerics.Vector3]")
+
+-- read a List<Vector3> from vnav into a Lua table (three ways, in case one doesn't work
+-- through SND's Lua bridge; all 0-based)
+local function readPathPoints(list)
+    local okN, n = pcall(function() return list.Count end)
+    if not okN or not n or n < 1 then return nil end
+    local arr
+    local getters = {
+        { "indexer", function(i) return list[i] end },
+        { "get_Item", function(i) return list:get_Item(i) end },
+        { "array", function(i) arr = arr or list:ToArray(); return arr[i] end },
+    }
+    for _, g in ipairs(getters) do
+        local pts, ok = {}, true
+        for i = 0, n - 1 do
+            local okV, v = pcall(g[2], i)
+            if not okV or v == nil then ok = false break end
+            local okX, pt = pcall(function() return { x = v.X, y = v.Y, z = v.Z } end)
+            if not okX or type(pt.x) ~= "number" then ok = false break end
+            pts[#pts + 1] = pt
+        end
+        if ok then return pts, g[1] end
+    end
+    return nil
+end
+
 -- ----------------------- learned timings -----------------------
 local teleN, flyN = 0, 0
 if LEARN then
@@ -417,7 +466,7 @@ end
 -- STATE_FILE keeps the last flag (refreshed while the run is busy), so a
 -- re-announcement that starts a new run soon after this one ends is ignored.
 local target = getFlag()
-if not target then yield("/echo [Hunt] No flag set.") return end
+local idleStart = target == nil           -- nothing to hunt: follow the focus target (if any)
 
 -- STATE_FILE: zone x z time killed. After a kill only a near-identical flag (an exact
 -- re-post of the same link) is a duplicate: another A rank can be close to the dead one.
@@ -426,11 +475,11 @@ local function near(a, b, r)
     return a ~= nil and b ~= nil and a.zone == b.zone and dist(a.x, a.z, b.x, b.z) < r
 end
 local last = readNums(STATE_FILE)
-if last and #last >= 4 and os.time() - last[4] < MEMORY then
+if target and last and #last >= 4 and os.time() - last[4] < MEMORY then
     local lf = { zone = last[1], x = last[2], z = last[3] }
     if near(target, lf, last[5] == 1 and KILLED_LEEWAY or LEEWAY) then
         log("same flag as before, ignoring")
-        return
+        idleStart = true
     end
 end
 log("HuntFlag " .. VERSION .. ", timer: " .. (now == os.clock and "os.clock" or "Stopwatch"))
@@ -656,9 +705,20 @@ local function targetStep(arrived, mark, fromFlag)
 end
 
 -- ----------------------- BossMod -----------------------
+local bossmodOn = false      -- we turned BossMod on and haven't turned it off since
+local moved = false          -- this run has sent movement commands
 local function bossmod(on)
     if not AUTO_BOSSMOD then return end
+    bossmodOn = on
     for _, cmd in ipairs(on and BOSSMOD_ON or BOSSMOD_OFF) do yield(cmd) end
+end
+
+-- SND calls this whenever the macro ends (finished, /snd stop, or an error): don't leave
+-- BossMod fighting or vnav flying on their own. Runs that did nothing leave both alone.
+-- (Older SND versions don't call it.)
+function OnStop()
+    if moved then pcall(function() IPC.vnavmesh.Stop() end) end
+    if bossmodOn then for _, cmd in ipairs(BOSSMOD_OFF) do yield(cmd) end end
 end
 
 -- current position of the mark with this EntityId, or nil if it's dead or gone
@@ -789,6 +849,7 @@ end
 -- One leg: get from wherever we are to `target`, target the mark, fight it.
 -- Every `return` inside ends the leg; the main loop below decides what's next.
 local function handle()
+    moved = true
     if AUTO_BOSSMOD then
         for _, cmd in ipairs(BOSSMOD_OFF) do yield(cmd) end   -- never fight trash on the way
     end
@@ -1075,7 +1136,6 @@ local function handle()
         goTarget(true)
     else
         -- long flight: fly a straight line now, let vnav plan only the last stretch
-        local ListV3 = importType("System.Collections.Generic.List`1[System.Numerics.Vector3]")
         local okList, wp = pcall(function() return ListV3() end)
         local okVec = Vector3 ~= nil and pcall(function() return Vector3(0, 0, 0) end)
         if not ListV3 or not okList or not wp or not okVec then
@@ -1162,28 +1222,7 @@ local function handle()
 
             -- read a List<Vector3> from vnav into a Lua table (three ways, in case one
             -- doesn't work through SND's Lua bridge; all 0-based)
-            local function readPoints(list)
-                local okN, n = pcall(function() return list.Count end)
-                if not okN or not n or n < 1 then return nil end
-                local arr
-                local getters = {
-                    { "indexer", function(i) return list[i] end },
-                    { "get_Item", function(i) return list:get_Item(i) end },
-                    { "array", function(i) arr = arr or list:ToArray(); return arr[i] end },
-                }
-                for _, g in ipairs(getters) do
-                    local pts, ok = {}, true
-                    for i = 0, n - 1 do
-                        local okV, v = pcall(g[2], i)
-                        if not okV or v == nil then ok = false break end
-                        local okX, pt = pcall(function() return { x = v.X, y = v.Y, z = v.Z } end)
-                        if not okX or type(pt.x) ~= "number" then ok = false break end
-                        pts[#pts + 1] = pt
-                    end
-                    if ok then return pts, g[1] end
-                end
-                return nil
-            end
+            local readPoints = readPathPoints
 
             local function d3(a, b) return math.sqrt((a.x - b.x)^2 + (a.y - b.y)^2 + (a.z - b.z)^2) end
 
@@ -1533,29 +1572,325 @@ local function handle()
     finish(flightStart, d0)
 end
 
--- ----------------------- main loop -----------------------
-while true do
-    tgt = { done = false, errors = 0, lastSetId = nil, clears = 0 }
-    fightPos, trackId = nil, nil
-    leg = { startZone = Svc.ClientState.TerritoryType, noted = false, killed = false, interrupted = false }
-    touch(true)
-    handle()
-    local f = pendingFlag()
-    if not f and leg.interrupted and not leg.killed then
-        log("redoing the leg after the interruption")
-    else
-        if not f then                                    -- last chance for a flag set just now
-            yield("/wait 1")
-            f = pendingFlag()
+
+-- ----------------------- follow mode -----------------------
+-- With no new flag: follow the focus target (a party member) around the zone and fight
+-- alongside them, e.g. for FATEs. Mounting and dismounting are left to other plugins
+-- (GiddyUp); we fly whenever we're mounted. Their position comes from the object table
+-- while they're nearby, otherwise from the party list (zone-wide). A new flag ends it.
+local ENGAGE_RANGE  = 40     -- join the leader's fight when this close (on the ground)
+local FIGHT_STAY    = 25     -- during a fight, go back to the leader when further than this
+local CALM_SECONDS  = 4      -- out of combat this long = fight over (not just between pulls)
+local SAVED_MAX     = 600    -- seconds: the saved "followed last" name is only used this fresh
+local SYNC_TRIES    = 5      -- /lsync attempts per fight
+local currentLeader = nil    -- who this run follows (kept across hunts)
+
+local function isPlayer(e)
+    local ok, yes = pcall(function() return e ~= nil and string.find(tostring(e.Type), "Pc", 1, true) ~= nil end)
+    return ok and yes
+end
+
+local function myName()
+    local ok, n = pcall(function() return Entity.Player.Name end)
+    return ok and n or nil
+end
+
+local function leaderInfo(name)
+    local okE, e = pcall(function() return Entity.GetEntityByName(name) end)
+    if okE and isPlayer(e) then
+        local p = e.Position
+        return { x = p.X, y = p.Y, z = p.Z, zone = Svc.ClientState.TerritoryType, obj = e }
+    end
+    local okP, info = pcall(function()
+        for i = 0, Svc.Party.Length - 1 do
+            local m = Svc.Party[i]
+            if m and m.Name.TextValue == name then
+                local p = m.Position
+                return { x = p.X, y = p.Y, z = p.Z, zone = m.Territory.RowId }
+            end
         end
-        if not f then break end
-        log(string.format("next flag: zone %d (%.0f, %.0f)", f.zone, f.x, f.z))
-        handled[#handled + 1] = target
-        for _, s in ipairs(seen) do
-            if not (s.loose and leg.notFound) then handled[#handled + 1] = s end
+        return nil
+    end)
+    if okP and info and not (info.x == 0 and info.y == 0 and info.z == 0) then return info end
+    return nil
+end
+
+-- "name<TAB>time": who we followed, and when (refreshed while following)
+local function saveLeader(name)
+    local fh = io.open(FOLLOW_FILE, "w")
+    if fh then fh:write(name .. "\t" .. tostring(os.time())) fh:close() end
+end
+local function savedLeader()
+    local fh = io.open(FOLLOW_FILE, "r")
+    if not fh then return nil end
+    local line = fh:read("*l") or ""
+    fh:close()
+    local name, t = line:match("^(.-)\t(%d+)$")
+    if name and name ~= "" and os.time() - tonumber(t) <= SAVED_MAX then return name end
+    return nil
+end
+
+-- Follow until a new flag. `baseline` is a flag to ignore (the one we just hunted, or a
+-- re-announced one at the start) within `radius`; it's forgotten MEMORY seconds after it
+-- was last on the map, like between separate runs. allowSaved: may use the saved name
+-- (only at the start of a run, never to pull a plain hunt run into following someone).
+-- Returns the new flag and the baseline if it's still remembered.
+local function followLeader(baseline, radius, allowSaved)
+    if not FOLLOW then return nil end
+    local me = myName()
+    local name, why = nil, "focus target"
+    local okF, fo = pcall(function() return Entity.FocusTarget end)
+    if okF and isPlayer(fo) and fo.Name ~= me then
+        name = fo.Name
+    elseif currentLeader and leaderInfo(currentLeader) then
+        name, why = currentLeader, "as before"
+    elseif allowSaved then
+        local s = savedLeader()
+        if s and s ~= me and leaderInfo(s) then name, why = s, "followed last time" end
+    end
+    if not name then return nil end
+    currentLeader, moved = name, true
+    saveLeader(name)
+    local lastSave = now()
+    log("no new flag: following " .. name .. " (" .. why .. ")")
+    if AUTO_BOSSMOD then for _, cmd in ipairs(BOSSMOD_OFF) do yield(cmd) end end
+
+    local base = baseline and { zone = baseline.zone, x = baseline.x, z = baseline.z, seen = now() } or nil
+    local fighting, calmSince, lastSync, syncTries, lastPlan = false, nil, -1e9, 0, -1e9
+    local plan = nil                     -- { task, fly, dest, zone, t0 } while vnav plans the way
+    local dest, destFly = nil, nil       -- where the running path goes
+    local lastNote = nil
+    local trail = {}                     -- leader positions over the last ~1.5 s (are they moving?)
+    local holding = false                -- we're with the leader and stopped
+    local function say(key, msg) if lastNote ~= key then lastNote = key; log(msg) end end
+
+    -- vnav plans from where we are when asked and then follows the path from its first
+    -- point, while we keep moving on the old path: start the new path where we are now
+    -- (after the closest route segment). Plans that are out of date are dropped.
+    local function pollPlan(L)
+        if not plan then return end
+        local okC, done = pcall(function() return plan.task.IsCompleted end)
+        if okC and not done then
+            if now() - plan.t0 > PLAN_MAX then plan = nil end     -- never came back: plan again
+            return
         end
-        target, seen, queued = f, {}, nil
+        local p0 = plan
+        plan = nil
+        if not okC then return end
+        local okR, path = pcall(function() return p0.task.Result end)
+        local okN, cnt = pcall(function() return path.Count end)
+        if not okR or not okN or not cnt or cnt == 0 then say("noroute", "no route to " .. name) return end
+        local d = dist(L.x, L.z, p0.dest.x, p0.dest.z)
+        if p0.zone ~= Svc.ClientState.TerritoryType or d > 30 then return end   -- they moved on
+        local okM = pcall(function()
+            local pts = readPathPoints(path)
+            waitNoPathfind()
+            if not pts then IPC.vnavmesh.MoveTo(path, p0.fly) return end
+            local q = Entity.Player.Position
+            local bestD, bestJ = math.huge, 1
+            for j = 1, math.max(1, #pts - 1) do
+                local a, b = pts[j], pts[j + 1] or pts[j]
+                local vx, vy, vz = b.x - a.x, b.y - a.y, b.z - a.z
+                local len2 = vx * vx + vy * vy + vz * vz
+                local t = 0
+                if len2 > 0 then
+                    t = math.max(0, math.min(1, ((q.X - a.x) * vx + (q.Y - a.y) * vy + (q.Z - a.z) * vz) / len2))
+                end
+                local dd = (a.x + vx * t - q.X)^2 + (a.y + vy * t - q.Y)^2 + (a.z + vz * t - q.Z)^2
+                if dd <= bestD then bestD, bestJ = dd, j end
+            end
+            local list = ListV3()
+            for i = math.min(bestJ + 1, #pts), #pts do list:Add(Vector3(pts[i].x, pts[i].y, pts[i].z)) end
+            IPC.vnavmesh.MoveTo(list, p0.fly)
+        end)
+        if okM then dest, destFly = p0.dest, p0.fly end
+    end
+
+    local function stopMoving()
+        plan, dest = nil, nil
+        if IPC.vnavmesh.IsRunning() then IPC.vnavmesh.Stop() end
+    end
+
+    local function step()
+        -- a new flag: go hunt it. The baseline stays remembered while it's on the map.
+        local f = getFlag()
+        if base then
+            if f and near(f, base, radius) then base.seen = now()
+            elseif now() - base.seen > MEMORY then base = nil end
+        end
+        if f and not (base and near(f, base, radius)) then return f end
+        if Svc.Condition[BetweenAreas] or not Player.Available or Entity.Player == nil then return end
+        if now() - lastSave > 10 then lastSave = now(); saveLeader(name) end
+
+        -- focus moved to another player: follow them instead
+        local okF2, fo2 = pcall(function() return Entity.FocusTarget end)
+        if okF2 and isPlayer(fo2) and fo2.Name ~= name and fo2.Name ~= me then
+            name, lastNote, currentLeader = fo2.Name, nil, fo2.Name
+            saveLeader(name)
+            log("now following " .. name)
+        end
+
+        local L = leaderInfo(name)
+        local sameZone = L ~= nil and L.zone == Svc.ClientState.TerritoryType
+        local q = Entity.Player.Position
+        local d, d3 = math.huge, math.huge
+        local t = now()
+        if sameZone then
+            d = dist(q.X, q.Z, L.x, L.z)
+            d3 = math.sqrt(d * d + (q.Y - L.y)^2)
+            trail[#trail + 1] = { t = t, x = L.x, z = L.z }
+            while #trail > 2 and t - trail[1].t > 1.5 do table.remove(trail, 1) end
+        else
+            trail = {}
+        end
+        local leaderSpeed = 0
+        if #trail > 0 and t - trail[1].t > 0.5 then
+            leaderSpeed = dist(trail[1].x, trail[1].z, L.x, L.z) / (t - trail[1].t)
+        end
+
+        -- fight alongside the leader: when we're in combat, or they're fighting near us
+        -- (on the ground, or right next to them if we're still in the air)
+        local leaderFighting = false
+        if sameZone and L.obj then pcall(function() leaderFighting = L.obj.IsInCombat end) end
+        local flying = Svc.Condition[Flying]
+        if Svc.Condition[InCombat]
+           or (leaderFighting and ((d < ENGAGE_RANGE and not flying) or d3 <= FOLLOW_DIST * 2)) then
+            calmSince = nil
+            if not fighting then
+                fighting, syncTries, holding = true, 0, false
+                waitNoPathfind()
+                stopMoving()
+                bossmod(true)
+                log("fighting alongside " .. name .. (AUTO_BOSSMOD and ", BossMod on" or ""))
+            end
+            if FATE_SYNC and syncTries < SYNC_TRIES and now() - lastSync > 3 then
+                local okS, need = pcall(function()
+                    local cf = Fates.CurrentFate
+                    return cf ~= nil and cf.MaxLevel < Player.Job.Level and not Player.IsLevelSynced
+                end)
+                if okS and need then
+                    lastSync, syncTries = now(), syncTries + 1
+                    yield("/lsync on")
+                    log("level sync on")
+                end
+            end
+            if sameZone and L.obj then
+                -- attack what the leader attacks (unless we already have a live hostile target)
+                pcall(function()
+                    local lt, cur = L.obj.Target, Entity.Target
+                    if lt and lt.IsHostile and lt.CurrentHp > 0
+                       and (cur == nil or cur.CurrentHp <= 0 or not cur.IsHostile) then
+                        lt:SetAsTarget()
+                    end
+                end)
+            end
+            -- the fight moved away from us: go back to the leader
+            if sameZone and d > FIGHT_STAY and not Svc.Condition[Casting] and not IPC.vnavmesh.IsRunning()
+               and not IPC.vnavmesh.PathfindInProgress() then
+                local fly = Svc.Condition[Mounted] and Player.CanFly
+                pcall(function() IPC.vnavmesh.PathfindAndMoveTo(Vector3(L.x, L.y, L.z), fly) end)
+            end
+            return
+        end
+        if fighting then
+            calmSince = calmSince or now()
+            if now() - calmSince < CALM_SECONDS then return end    -- between pulls
+            fighting = false
+            bossmod(false)
+            log("fight over" .. (AUTO_BOSSMOD and ", BossMod off" or ""))
+        end
+
+        local okHp, hp = pcall(function() return Entity.Player.CurrentHp end)
+        if okHp and hp == 0 then stopMoving() say("dead", "you're down, waiting") return end
+        if not L then stopMoving() say("lost", "can't see " .. name .. " (not nearby and not in your party)") return end
+        if not sameZone then stopMoving() say("zone", name .. " is in another zone, waiting") return end
+
+        -- follow: stop near the leader once they've stopped too; set off again when they're
+        -- twice FollowDistance away (no stop-and-go while they're on the move)
+        pollPlan(L)
+        if holding and d3 <= FOLLOW_DIST * 2 then return end
+        holding = false
+        if d3 <= FOLLOW_DIST and leaderSpeed < 2 then
+            stopMoving()
+            holding = true
+            say("near", "with " .. name)
+            return
+        end
+        if d3 <= FOLLOW_DIST then return end      -- with them, and they're moving: keep going
+        local fly = Svc.Condition[Mounted] and Player.CanFly
+        local running = IPC.vnavmesh.IsRunning() or IPC.vnavmesh.PathfindInProgress()
+        local drift = dest and dist(dest.x, dest.z, L.x, L.z) or math.huge
+        if not plan and now() - lastPlan > 1.5 and not IPC.vnavmesh.PathfindInProgress()
+           and (not running or not dest or drift > math.max(10, d * 0.15) or destFly ~= fly) then
+            lastPlan = now()
+            local okT, task = pcall(function()
+                return IPC.vnavmesh.Pathfind(Vector3(q.X, q.Y, q.Z), Vector3(L.x, L.y, L.z), fly)
+            end)
+            if okT and task then
+                plan = { task = task, fly = fly, dest = { x = L.x, z = L.z }, zone = L.zone, t0 = now() }
+                say("go", string.format("following %s (%.0fy, %s)", name, d, fly and "flying" or "on foot"))
+            end
+        end
+    end
+
+    while true do
+        yield(POLL)
+        local f = step()
+        if f then
+            waitNoPathfind()
+            IPC.vnavmesh.Stop()                  -- don't fly on (it would cancel a teleport)
+            if fighting then bossmod(false) end
+            log(string.format("new flag (zone %d): hunting it, then back to following %s", f.zone, name))
+            return f, base
+        end
     end
 end
-if leg.reached then touch(true)
-else writeNums(STATE_FILE, target.zone, target.x, target.z, 0, 0) end   -- never got there: don't block a re-run
+
+-- ----------------------- main loop -----------------------
+if idleStart then
+    -- nothing new to hunt: follow. A re-announced flag stays ignored (after a kill only
+    -- exact re-posts, as at the start of a run).
+    local radius = (last and last[5] == 1) and KILLED_LEEWAY or LEEWAY
+    local f, base = followLeader(target, radius, true)
+    if not f then
+        if not target then yield("/echo [Hunt] No flag set.") end
+        return
+    end
+    handled = base and { base } or {}
+    target = f
+end
+-- hunt (one leg per flag), then follow the focus target until the next flag
+while true do
+    while true do
+        tgt = { done = false, errors = 0, lastSetId = nil, clears = 0 }
+        fightPos, trackId = nil, nil
+        leg = { startZone = Svc.ClientState.TerritoryType, noted = false, killed = false, interrupted = false }
+        touch(true)
+        handle()
+        local f = pendingFlag()
+        if not f and leg.interrupted and not leg.killed then
+            log("redoing the leg after the interruption")
+        else
+            if not f then                                    -- last chance for a flag set just now
+                yield("/wait 1")
+                f = pendingFlag()
+            end
+            if not f then break end
+            log(string.format("next flag: zone %d (%.0f, %.0f)", f.zone, f.x, f.z))
+            handled[#handled + 1] = target
+            for _, s in ipairs(seen) do
+                if not (s.loose and leg.notFound) then handled[#handled + 1] = s end
+            end
+            target, seen, queued = f, {}, nil
+        end
+    end
+    if leg.reached then touch(true)
+    else writeNums(STATE_FILE, target.zone, target.x, target.z, 0, 0) end   -- never got there: don't block a re-run
+
+    -- hunt done: follow again until the next flag. Like a new run: the hunted flag is
+    -- ignored if re-posted (after a kill only exact re-posts), others count as new.
+    local f, base = followLeader(leg.reached and target or nil, leg.killed and KILLED_LEEWAY or LEEWAY, false)
+    if not f then break end
+    handled = base and { base } or {}
+    target, seen, queued = f, {}, nil
+end

@@ -14,6 +14,12 @@ FINAL FANTASY XIV tools and macros.
 6. **Turns BossMod on for the fight and off when the mark dies.** It also turns BossMod off at the start of every leg, so it never fights trash while travelling.
 7. **Learns your real teleport time and flying speed**, so the route choice in step 3 improves with use.
 
+**Follow mode (e.g. FATEs).** Run it with no new flag and a party member as your focus target (`/focustarget`), and it follows them around the zone instead:
+- **Travel:** it flies or runs to them and stops near them. Mounting and dismounting are left to a plugin such as GiddyUp.
+- **Fighting:** when they fight, it joins in. It turns BossMod on, attacks what they attack, and level syncs in a FATE that's below your level. BossMod goes off again once the fighting stops.
+- **Far away:** a party member who's too far to be loaded is tracked through the party list. It also remembers who you followed last, for when they're out of range at the start.
+- **Hunts take priority:** a new hunt flag takes over, and after the hunt it follows again. Stop it with `/snd stop "HuntFlag"`.
+
 ### Requirements
 
 - [Dalamud](https://goatcorp.github.io/) with:
@@ -21,6 +27,7 @@ FINAL FANTASY XIV tools and macros.
   - **vnavmesh**: repo `https://puni.sh/api/repository/veyn`
   - **BossMod** (optional, for the fight presets): `VBM AI` and `VBM Default`, or change the commands in settings
 - A plugin that handles cross-zone travel to the flag (the macro only moves you within the current map)
+- For follow mode: a plugin that mounts and dismounts for you, such as GiddyUp
 
 ### Install
 
@@ -62,6 +69,7 @@ SND checks GitHub for a newer commit of the file when it loads (game start or pl
 | Movement | Mount / WalkOnly / NavRange | Roulette / 40 y / 800 y | Mount to use, walk-only distance, distance below which vnavmesh plans the route |
 | Movement | Clearance / ClimbRetry / MaxRetries | 20 y / 40 y / 2 | Straight-line flight height and wall recovery |
 | Movement | PlanAhead | on | On long flights, plan the whole route in the background and switch onto it when ready |
+| Follow | FollowFocusTarget / FollowDistance / FateLevelSync | on / 10 y / on | Follow mode (see above), how close to stay, level sync in FATEs |
 | Advanced | PlanLeadSeconds, ClimbAngle, ClimbSpeedEstimate, DescentAngle, StuckWindowMs, StuckPercent, StuckGraceMs | | Fine-tuning for straight-line flights |
 
 Learned timings are stored in `%TEMP%\snd_hunt_learned.txt`. Delete that file to start learning again from the defaults.

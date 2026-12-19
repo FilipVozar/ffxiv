@@ -2,6 +2,15 @@
 
 ## HuntFlag
 
+### 1.10.0
+- **Follow mode.** With no new flag (or only a re-announced one) and a party member as your focus target, the macro follows them instead of quitting. This is meant for FATEs and similar.
+  - **Travel:** it flies or runs to them and re-plans when they move away. It joins the new route where you are rather than flying back to its start, and stops near them once they've stopped (`FollowDistance`, 10 y, measured in 3D). It doesn't mount or dismount; leave that to GiddyUp or similar.
+  - **Fighting:** it joins in when they're fighting near you (on the ground, or right next to them if you're still in the air), or when you're in combat. It turns BossMod on, attacks what they attack, and goes back to them if the fight drifts. In a FATE below your level it runs `/lsync on` (`FateLevelSync`, at most 5 tries per fight). BossMod goes off after 4 s without combat, also when they leave or zone mid-fight.
+  - **Far away:** party members too far away to be loaded are tracked zone-wide through the party list. If they're out of range when you start the macro (so no focus target), it follows the person you followed within the last 10 minutes, as long as they're in your party. A saved name never makes a plain hunt run start following someone after the kill. If they leave the zone, it waits.
+  - **Hunts take priority:** a new hunt flag stops the movement at once (so a teleport isn't interrupted) and takes over. After the hunt it goes back to following. Like a new run, it then ignores only re-posts of the hunted flag (after a kill, only exact re-posts), and only for `DuplicateMemory` after the flag was last on the map. The zone's other A rank nearby, or the same spot flagged again later, is hunted.
+  - New settings: `FollowFocusTarget` (on), `FollowDistance`, `FateLevelSync` (on).
+- Stopping the macro (`/snd stop`), or it ending, now stops vnavmesh and turns BossMod off if the run turned it on. Runs that did nothing leave both alone. This needs a recent SND.
+
 ### 1.9.1
 - No more flying back at the 800y hand-over. vnavmesh plans from where you were when the macro asked and then follows the route from its first point. Meanwhile you kept flying, so you went back to it. Hand-over routes are now joined where you are, never behind you.
 - At 800y, a finished background route within 100y is used directly (no new vnavmesh query). If it's further away, the macro plans afresh as before and keeps the background route as a fallback if that fails.
