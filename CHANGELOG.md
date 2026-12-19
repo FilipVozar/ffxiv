@@ -2,6 +2,10 @@
 
 ## HuntFlag
 
+### 1.10.1
+- Follow mode now teleports too. If the person you follow is more than 300y away and has stopped (e.g. at a FATE) or has just teleported, it makes the same comparison as for hunts: fly directly, or teleport to an aetheryte on the map first if that's at least `TeleportMarginSeconds` faster. While they're still flying somewhere, it follows by air, because it can't tell where they'll stop. It checks at most every 5s and waits 20s after a teleport before considering another.
+- Internal: route choice and teleporting moved into shared functions (hunt behaviour unchanged).
+
 ### 1.10.0
 - **Follow mode.** With no new flag (or only a re-announced one) and a party member as your focus target, the macro follows them instead of quitting. This is meant for FATEs and similar.
   - **Travel:** it flies or runs to them and re-plans when they move away. It joins the new route where you are rather than flying back to its start, and stops near them once they've stopped (`FollowDistance`, 10 y, measured in 3D). It doesn't mount or dismount; leave that to GiddyUp or similar.

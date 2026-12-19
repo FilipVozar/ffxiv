@@ -15,7 +15,7 @@ FINAL FANTASY XIV tools and macros.
 7. **Learns your real teleport time and flying speed**, so the route choice in step 3 improves with use.
 
 **Follow mode (e.g. FATEs).** Run it with no new flag and a party member as your focus target (`/focustarget`), and it follows them around the zone instead:
-- **Travel:** it flies or runs to them and stops near them. Mounting and dismounting are left to a plugin such as GiddyUp.
+- **Travel:** it flies or runs to them and stops near them. When they've stopped far away, it teleports to a closer aetheryte if that's faster, as for hunts. Mounting and dismounting are left to a plugin such as GiddyUp.
 - **Fighting:** when they fight, it joins in. It turns BossMod on, attacks what they attack, and level syncs in a FATE that's below your level. BossMod goes off again once the fighting stops.
 - **Far away:** a party member who's too far to be loaded is tracked through the party list. It also remembers who you followed last, for when they're out of range at the start.
 - **Hunts take priority:** a new hunt flag takes over, and after the hunt it follows again. Stop it with `/snd stop "HuntFlag"`.

@@ -1,7 +1,7 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.10.0
+version: 1.10.1
 description: >-
   Hunt-train flag mover for A-rank trains (and, with no flag, follows your focus target, e.g. for FATEs). Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
@@ -346,7 +346,7 @@ local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local ROUTE_CAP     = 300    -- route estimate: ignore surfaces more than this above the higher end
 local PROFILE_CAP   = 600    -- straight-line flights: same, more generous (mountain ranges)
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.10.0"
+local VERSION       = "1.10.1"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"
@@ -846,6 +846,198 @@ local function finish(flightStart, d0)
     end
 end
 
+-- ----------------------- route choice: fly directly, or teleport within the map first? -----------------------
+-- Estimated flight time from a point to the flag, including height: the ground along
+-- the straight line is sampled, the route climbs at most ClimbSlope (anything steeper,
+-- like a cliff right next to the start, is climbed at ClimbSpeed) and may dive freely
+-- to the landing spot. Riding (no flying) just uses horizontal distance.
+local COST_STEP = 20
+local function routeTimeTo(sx, sy, sz, tx, flagY, tz, label)
+    local speed = Player.CanFly and FLY_SPEED or RIDE_SPEED
+    local h = dist(sx, sz, tx, tz)
+    if not Player.CanFly or not flagY then return h / speed, 0 end
+    local n = math.max(1, math.ceil(h / COST_STEP))
+    local step = h / n
+    -- ground along the line, looked up from at most ROUTE_CAP above the higher end
+    local top = math.max(sy, flagY) + ROUTE_CAP
+    local g = {}
+    for i = 1, n - 1 do
+        local f = i / n
+        g[i] = groundY(sx + (tx - sx) * f, sz + (tz - sz) * f, top, 8)
+    end
+    -- no ground found (water, gaps in the mesh): fill in from the nearest samples
+    -- either side instead of treating it as a pit
+    local known = { [0] = sy - CLEARANCE, [n] = flagY - CLEARANCE }
+    for i = 1, n - 1 do known[i] = g[i] end
+    for i = 1, n - 1 do
+        if not g[i] then
+            local a, b = i - 1, i + 1
+            while not known[a] do a = a - 1 end
+            while not known[b] do b = b + 1 end
+            g[i] = known[a] + (known[b] - known[a]) * (i - a) / (b - a)
+        end
+    end
+    -- median of 3: a single odd sample (a pole, a gap) doesn't make a mountain or a pit
+    local alt = { [0] = sy }
+    for i = 1, n - 1 do
+        local a, b, c = g[i - 1] or g[i], g[i], g[i + 1] or g[i]
+        if b then
+            a, c = a or b, c or b
+            local m = math.max(math.min(a, b), math.min(math.max(a, b), c))
+            alt[i] = m + CLEARANCE
+        else
+            alt[i] = -1e9
+        end
+    end
+    alt[n] = flagY
+    if label and DEBUG then
+        local lo, hi, miss = math.huge, -math.huge, 0
+        for i = 1, n - 1 do
+            if known[i] then lo, hi = math.min(lo, known[i]), math.max(hi, known[i]) else miss = miss + 1 end
+        end
+        log(string.format("  ground %s: start Y=%.0f, flag Y=%.0f, along the way %s (%d samples, %d missing)",
+            label, sy, flagY, lo <= hi and string.format("%.0f..%.0f", lo, hi) or "n/a", n - 1, miss))
+    end
+    for i = n - 1, 1, -1 do alt[i] = math.max(alt[i], alt[i + 1] - CLIMB_SLOPE * step) end
+    local t, climb = 0, 0
+    for i = 0, n - 1 do
+        local dy = alt[i + 1] - alt[i]
+        local maxUp = CLIMB_SLOPE * step
+        if dy > maxUp then
+            t = t + math.sqrt(step * step + maxUp * maxUp) / speed + (dy - maxUp) / CLIMB_SPEED
+        else
+            t = t + math.sqrt(step * step + dy * dy) / speed
+        end
+        if dy > 0 then climb = climb + dy end
+    end
+    return t, climb
+end
+
+
+-- attuned aetherytes, 0-based list; falls back to ipairs if indexing doesn't work
+local function aetherytes()
+    local list = {}
+    local ok = pcall(function()
+        local al = Svc.AetheryteList
+        for i = 0, al.Length - 1 do
+            local a = al[i]
+            if a then list[#list + 1] = a end
+        end
+    end)
+    if not ok or #list == 0 then
+        list = {}
+        pcall(function() for _, a in ipairs(Svc.AetheryteList) do list[#list + 1] = a end end)
+    end
+    return list
+end
+
+local function aetheryteName(a)
+    local ok, n = pcall(function()
+        local s = a.AetheryteData.Value.PlaceName.Value.Name
+        local okT, t = pcall(function() return s:ExtractText() end)
+        if okT and t then return t end
+        return tostring(s)
+    end)
+    return ok and n or ("#" .. tostring(a.AetheryteId))
+end
+
+
+-- The fastest teleport toward (tx, flagY, tz) in `zone`, if it beats `directTime` by at least
+-- TeleportMargin seconds. quiet: only log the outcome when it's a teleport.
+local function pickTeleport(zone, tx, flagY, tz, directTime, quiet)
+    local bestTime, bestAeth, bestName = math.huge, nil, nil
+    for _, a in ipairs(aetherytes()) do
+        if a.TerritoryId == zone and a.SubIndex == 0 then
+            local name = aetheryteName(a)
+            if AETH_BLACKLIST[name:lower()] then
+                if not quiet then log("skipping blacklisted aetheryte " .. name) end
+            else
+                local ok, pos = pcall(function() return Instances.Telepo:GetAetherytePosition(a.AetheryteId) end)
+                if ok and pos then
+                    local ay = pos.Y
+                    if ay == 0 then                          -- no height in the game data: use the ground there
+                        ay = groundY(pos.X, pos.Z, 1024, 8) or ay
+                    end
+                    local ft, climb = routeTimeTo(pos.X, ay, pos.Z, tx, flagY, tz)
+                    local t = TELEPORT_TIME + ft
+                    if not quiet then
+                        log(string.format("  via %s: %.0fs (%.0fy away, climb %.0fy)", name, t, dist(pos.X, pos.Z, tx, tz), climb))
+                    end
+                    if t < bestTime then bestTime, bestAeth, bestName = t, a, name end
+                end
+            end
+        end
+    end
+    -- teleport only if it beats flying directly by at least TeleportMargin seconds
+    if bestAeth and bestTime + TP_MARGIN > directTime then
+        if not quiet then
+            local saved = directTime - bestTime
+            if saved > 0 then
+                log(string.format("teleport to %s saves only %.1fs (< %.0fs margin)", bestName, saved, TP_MARGIN))
+            else
+                log(string.format("teleport to %s would be %.1fs slower", bestName, -saved))
+            end
+        end
+        return nil
+    end
+    return bestAeth, bestName, bestTime
+end
+
+-- Teleport to an aetheryte on this map: stop, let the character settle, cast (retry once),
+-- wait out the loading screen and the navmesh. Learns the teleport time. True if it went.
+local function teleportTo(bestAeth)
+    -- Teleport is refused while moving, casting or still in an animation lock, so stop
+    -- vnav and let the character settle first; then allow ~1.5 s for the cast to start
+    -- and retry once before giving up.
+    waitNoPathfind()
+    IPC.vnavmesh.Stop()
+    local s0 = Entity.Player and Entity.Player.Position
+    for _ = 1, 15 do
+        yield(POLL)
+        local s1 = Entity.Player and Entity.Player.Position
+        if not (s0 and s1) or math.abs(s1.X - s0.X) + math.abs(s1.Y - s0.Y) + math.abs(s1.Z - s0.Z) < 0.1 then break end
+        s0 = s1
+    end
+    local tpStart = now()
+    local cast, loading = false, false
+    for attempt = 1, 2 do
+        pcall(function() Actions.Teleport(bestAeth.AetheryteId) end)
+        for _ = 1, 15 do
+            if Svc.Condition[Casting] or Svc.Condition[BetweenAreas] then cast = true break end
+            yield(POLL)
+        end
+        if cast then break end
+        log(string.format("teleport didn't start (try %d; combat=%s, mounted=%s, casting=%s)", attempt,
+            tostring(Svc.Condition[InCombat]), tostring(Svc.Condition[Mounted]), tostring(Svc.Condition[Casting])))
+    end
+    if cast then
+        while Svc.Condition[Casting] do yield(POLL) end
+        loading = Svc.Condition[BetweenAreas]
+        for _ = 1, 20 do
+            if loading then break end
+            yield(POLL)
+            loading = Svc.Condition[BetweenAreas]
+        end
+        while Svc.Condition[BetweenAreas] or not Player.Available do yield(POLL) end
+        local navStart = now()
+        while not navmeshMatchesHere() do
+            if now() - navStart > NAV_CHECK_TIMEOUT and IPC.vnavmesh.IsReady() then break end
+            yield(POLL)
+        end
+        if loading then
+            local s = now() - tpStart
+            TELEPORT_TIME, teleN = blend(TELEPORT_TIME, teleN, s), teleN + 1
+            saveLearned()
+            log(string.format("teleport took %.1fs (avg %.1fs)", s, TELEPORT_TIME))
+        else
+            log("teleport cast interrupted, flying from here")
+        end
+    else
+        log("teleport didn't start, flying from here")
+    end
+    return cast and loading
+end
+
 -- One leg: get from wherever we are to `target`, target the mark, fight it.
 -- Every `return` inside ends the leg; the main loop below decides what's next.
 local function handle()
@@ -917,187 +1109,14 @@ local function handle()
     end
 
     -- ----------------------- 4. fly from here, or teleport within this map first? -----------------------
-    local speed = Player.CanFly and FLY_SPEED or RIDE_SPEED
-
-    -- Estimated flight time from a point to the flag, including height: the ground along
-    -- the straight line is sampled, the route climbs at most ClimbSlope (anything steeper,
-    -- like a cliff right next to the start, is climbed at ClimbSpeed) and may dive freely
-    -- to the landing spot. Riding (no flying) just uses horizontal distance.
-    local COST_STEP = 20
     local flagY = floorY(target.x, target.z)
-    local function routeTime(sx, sy, sz, label)
-        local h = dist(sx, sz, target.x, target.z)
-        if not Player.CanFly or not flagY then return h / speed, 0 end
-        local n = math.max(1, math.ceil(h / COST_STEP))
-        local step = h / n
-        -- ground along the line, looked up from at most ROUTE_CAP above the higher end
-        local top = math.max(sy, flagY) + ROUTE_CAP
-        local g = {}
-        for i = 1, n - 1 do
-            local f = i / n
-            g[i] = groundY(sx + (target.x - sx) * f, sz + (target.z - sz) * f, top, 8)
-        end
-        -- no ground found (water, gaps in the mesh): fill in from the nearest samples
-        -- either side instead of treating it as a pit
-        local known = { [0] = sy - CLEARANCE, [n] = flagY - CLEARANCE }
-        for i = 1, n - 1 do known[i] = g[i] end
-        for i = 1, n - 1 do
-            if not g[i] then
-                local a, b = i - 1, i + 1
-                while not known[a] do a = a - 1 end
-                while not known[b] do b = b + 1 end
-                g[i] = known[a] + (known[b] - known[a]) * (i - a) / (b - a)
-            end
-        end
-        -- median of 3: a single odd sample (a pole, a gap) doesn't make a mountain or a pit
-        local alt = { [0] = sy }
-        for i = 1, n - 1 do
-            local a, b, c = g[i - 1] or g[i], g[i], g[i + 1] or g[i]
-            if b then
-                a, c = a or b, c or b
-                local m = math.max(math.min(a, b), math.min(math.max(a, b), c))
-                alt[i] = m + CLEARANCE
-            else
-                alt[i] = -1e9
-            end
-        end
-        alt[n] = flagY
-        if label and DEBUG then
-            local lo, hi, miss = math.huge, -math.huge, 0
-            for i = 1, n - 1 do
-                if known[i] then lo, hi = math.min(lo, known[i]), math.max(hi, known[i]) else miss = miss + 1 end
-            end
-            log(string.format("  ground %s: start Y=%.0f, flag Y=%.0f, along the way %s (%d samples, %d missing)",
-                label, sy, flagY, lo <= hi and string.format("%.0f..%.0f", lo, hi) or "n/a", n - 1, miss))
-        end
-        for i = n - 1, 1, -1 do alt[i] = math.max(alt[i], alt[i + 1] - CLIMB_SLOPE * step) end
-        local t, climb = 0, 0
-        for i = 0, n - 1 do
-            local dy = alt[i + 1] - alt[i]
-            local maxUp = CLIMB_SLOPE * step
-            if dy > maxUp then
-                t = t + math.sqrt(step * step + maxUp * maxUp) / speed + (dy - maxUp) / CLIMB_SPEED
-            else
-                t = t + math.sqrt(step * step + dy * dy) / speed
-            end
-            if dy > 0 then climb = climb + dy end
-        end
-        return t, climb
-    end
-
-    local directTime, directClimb = routeTime(p.X, p.Y, p.Z, "direct")
-    local bestTime, bestAeth = math.huge, nil            -- best teleport option
-    -- attuned aetherytes, 0-based list; falls back to ipairs if indexing doesn't work
-    local function aetherytes()
-        local list = {}
-        local ok = pcall(function()
-            local al = Svc.AetheryteList
-            for i = 0, al.Length - 1 do
-                local a = al[i]
-                if a then list[#list + 1] = a end
-            end
-        end)
-        if not ok or #list == 0 then
-            list = {}
-            pcall(function() for _, a in ipairs(Svc.AetheryteList) do list[#list + 1] = a end end)
-        end
-        return list
-    end
-
-    local function aetheryteName(a)
-        local ok, n = pcall(function()
-            local s = a.AetheryteData.Value.PlaceName.Value.Name
-            local okT, t = pcall(function() return s:ExtractText() end)
-            if okT and t then return t end
-            return tostring(s)
-        end)
-        return ok and n or ("#" .. tostring(a.AetheryteId))
-    end
-
-    local bestName = nil
-    for _, a in ipairs(aetherytes()) do
-        if a.TerritoryId == target.zone and a.SubIndex == 0 then
-            local name = aetheryteName(a)
-            if AETH_BLACKLIST[name:lower()] then
-                log("skipping blacklisted aetheryte " .. name)
-            else
-                local ok, pos = pcall(function() return Instances.Telepo:GetAetherytePosition(a.AetheryteId) end)
-                if ok and pos then
-                    local ay = pos.Y
-                    if ay == 0 then                          -- no height in the game data: use the ground there
-                        ay = groundY(pos.X, pos.Z, 1024, 8) or ay
-                    end
-                    local ft, climb = routeTime(pos.X, ay, pos.Z)
-                    local t = TELEPORT_TIME + ft
-                    log(string.format("  via %s: %.0fs (%.0fy away, climb %.0fy)", name, t, dist(pos.X, pos.Z, target.x, target.z), climb))
-                    if t < bestTime then bestTime, bestAeth, bestName = t, a, name end
-                end
-            end
-        end
-    end
-    -- teleport only if it beats flying directly by at least TeleportMargin seconds
-    if bestAeth and bestTime + TP_MARGIN > directTime then
-        local saved = directTime - bestTime
-        if saved > 0 then
-            log(string.format("teleport to %s saves only %.1fs (< %.0fs margin)", bestName, saved, TP_MARGIN))
-        else
-            log(string.format("teleport to %s would be %.1fs slower", bestName, -saved))
-        end
-        bestAeth = nil
-    end
+    local directTime, directClimb = routeTimeTo(p.X, p.Y, p.Z, target.x, flagY, target.z, "direct")
+    local bestAeth, bestName, bestTime = pickTeleport(target.zone, target.x, flagY, target.z, directTime)
     log(string.format("direct %.0fs (%.0fy away, climb %.0fy) -> %s", directTime, d, directClimb,
         bestAeth and string.format("teleport to %s (%.0fs)", bestName, bestTime) or "fly directly"))
 
     if bestAeth then
-        -- Teleport is refused while moving, casting or still in an animation lock, so stop
-        -- vnav and let the character settle first; then allow ~1.5 s for the cast to start
-        -- and retry once before giving up.
-        waitNoPathfind()
-        IPC.vnavmesh.Stop()
-        local s0 = Entity.Player and Entity.Player.Position
-        for _ = 1, 15 do
-            yield(POLL)
-            local s1 = Entity.Player and Entity.Player.Position
-            if not (s0 and s1) or math.abs(s1.X - s0.X) + math.abs(s1.Y - s0.Y) + math.abs(s1.Z - s0.Z) < 0.1 then break end
-            s0 = s1
-        end
-        local tpStart = now()
-        local cast = false
-        for attempt = 1, 2 do
-            pcall(function() Actions.Teleport(bestAeth.AetheryteId) end)
-            for _ = 1, 15 do
-                if Svc.Condition[Casting] or Svc.Condition[BetweenAreas] then cast = true break end
-                yield(POLL)
-            end
-            if cast then break end
-            log(string.format("teleport didn't start (try %d; combat=%s, mounted=%s, casting=%s)", attempt,
-                tostring(Svc.Condition[InCombat]), tostring(Svc.Condition[Mounted]), tostring(Svc.Condition[Casting])))
-        end
-        if cast then
-            while Svc.Condition[Casting] do yield(POLL) end
-            local loading = Svc.Condition[BetweenAreas]
-            for _ = 1, 20 do
-                if loading then break end
-                yield(POLL)
-                loading = Svc.Condition[BetweenAreas]
-            end
-            while Svc.Condition[BetweenAreas] or not Player.Available do yield(POLL) end
-            local navStart = now()
-            while not navmeshMatchesHere() do
-                if now() - navStart > NAV_CHECK_TIMEOUT and IPC.vnavmesh.IsReady() then break end
-                yield(POLL)
-            end
-            if loading then
-                local s = now() - tpStart
-                TELEPORT_TIME, teleN = blend(TELEPORT_TIME, teleN, s), teleN + 1
-                saveLearned()
-                log(string.format("teleport took %.1fs (avg %.1fs)", s, TELEPORT_TIME))
-            else
-                log("teleport cast interrupted, flying from here")
-            end
-        else
-            log("teleport didn't start, flying from here")
-        end
+        teleportTo(bestAeth)
         if superseded() or legInterrupted() then return end
     end
 
@@ -1583,6 +1602,7 @@ local FIGHT_STAY    = 25     -- during a fight, go back to the leader when furth
 local CALM_SECONDS  = 4      -- out of combat this long = fight over (not just between pulls)
 local SAVED_MAX     = 600    -- seconds: the saved "followed last" name is only used this fresh
 local SYNC_TRIES    = 5      -- /lsync attempts per fight
+local TP_FOLLOW_MIN = 300    -- only consider teleporting when the leader is further than this
 local currentLeader = nil    -- who this run follows (kept across hunts)
 
 local function isPlayer(e)
@@ -1662,6 +1682,7 @@ local function followLeader(baseline, radius, allowSaved)
     local lastNote = nil
     local trail = {}                     -- leader positions over the last ~1.5 s (are they moving?)
     local holding = false                -- we're with the leader and stopped
+    local lastTpCheck, lastTp = -1e9, -1e9
     local function say(key, msg) if lastNote ~= key then lastNote = key; log(msg) end end
 
     -- vnav plans from where we are when asked and then follows the path from its first
@@ -1817,6 +1838,25 @@ local function followLeader(baseline, radius, allowSaved)
             return
         end
         if d3 <= FOLLOW_DIST then return end      -- with them, and they're moving: keep going
+
+        -- far away: teleport to an aetheryte near them if that's faster than flying (same
+        -- comparison as for hunts). Only once they've stopped (e.g. at a FATE) or right after
+        -- they teleported themselves: while they're flying, we don't know where they'll be.
+        local watched = #trail > 0 and now() - trail[1].t >= 1      -- enough to tell if they're moving
+        if d > TP_FOLLOW_MIN and watched and (leaderSpeed < 3 or leaderSpeed > 60) and now() - lastTpCheck > 5
+           and now() - lastTp > 20 and not Svc.Condition[InCombat] then
+            lastTpCheck = now()
+            local ty = floorY(L.x, L.z) or L.y
+            local direct = routeTimeTo(q.X, q.Y, q.Z, L.x, ty, L.z)
+            local aeth, aname, atime = pickTeleport(L.zone, L.x, ty, L.z, direct, true)
+            if aeth then
+                log(string.format("%s is %.0fy away: teleporting to %s (%.0fs, flying %.0fs)", name, d, aname, atime, direct))
+                plan, dest, holding = nil, nil, false
+                teleportTo(aeth)
+                lastTp, trail, lastNote = now(), {}, nil
+                return
+            end
+        end
         local fly = Svc.Condition[Mounted] and Player.CanFly
         local running = IPC.vnavmesh.IsRunning() or IPC.vnavmesh.PathfindInProgress()
         local drift = dest and dist(dest.x, dest.z, L.x, L.z) or math.huge
