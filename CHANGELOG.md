@@ -2,6 +2,13 @@
 
 ## HuntFlag
 
+### 1.12.0
+- A party running the macro no longer lands on one point. Each character lands on its own spot near the flag (`LandingSpread`, 10 y; 0 = the exact spot as before):
+  - The spot is on the side you come from, so nobody overshoots the mark. It's at the character's own angle (up to 60° either side of the approach) and distance (6–10 y). Both come from the character's name, so they differ between characters and stay the same every run.
+  - The macro checks there's ground at about the flag's height there, falls back to half the distance, then to the flag itself.
+  - The same applies when it steers to the mark (it lands beside the mark, not on it) and in follow mode (it stops beside the leader).
+  - BossMod still positions you for the fight; this only changes where you land.
+
 ### 1.11.0
 - A flag within `MarkVisibleRange` (40 y) of you no longer moves you a few yalms. That's close enough that a mark at the flag would be visible, so the macro checks for up to 1.5 s (objects may still be loading):
   - **A hunt mark is there:** it targets it and fights from where you stand; BossMod handles positioning.

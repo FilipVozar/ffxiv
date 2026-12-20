@@ -69,6 +69,7 @@ SND checks GitHub for a newer commit of the file when it loads (game start or pl
 | Movement | Mount / WalkOnly / NavRange | Roulette / 40 y / 800 y | Mount to use, walk-only distance, distance below which vnavmesh plans the route |
 | Movement | Clearance / ClimbRetry / MaxRetries | 20 y / 40 y / 2 | Straight-line flight height and wall recovery |
 | Movement | PlanAhead | on | On long flights, plan the whole route in the background and switch onto it when ready |
+| Movement | LandingSpread | 10 y | Land up to this far from the flag, each character on its own spot (0 = exact spot) |
 | Follow | FollowFocusTarget / FollowDistance / FateLevelSync | on / 10 y / on | Follow mode (see above), how close to stay, level sync in FATEs |
 | Advanced | PlanLeadSeconds, ClimbAngle, ClimbSpeedEstimate, DescentAngle, StuckWindowMs, StuckPercent, StuckGraceMs | | Fine-tuning for straight-line flights |
 

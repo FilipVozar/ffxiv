@@ -1,7 +1,7 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.11.0
+version: 1.12.0
 description: >-
   Hunt-train flag mover for A-rank trains (and, with no flag, follows your focus target, e.g. for FATEs). Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
@@ -118,6 +118,13 @@ configs:
     type: bool
     section: Targeting
     description: Once the mark has loaded in, head for its exact position instead of the conductor's flag.
+  LandingSpread:
+    default: 10
+    type: int
+    min: 0
+    max: 30
+    section: Movement
+    description: Yalms. Land up to this far from the flag (or the mark, or the one you follow), each character on its own spot on the side it comes from, so a party doesn't all land on one point. 0 = the exact spot.
   SteerDistance:
     default: 10
     type: int
@@ -308,6 +315,7 @@ local TARGET_WAIT   = cfg("TargetWait", 5)
 local TARGET_CONFIRM= cfg("TargetConfirm", 45)
 local STEER         = cfg("SteerToMark", true)
 local STEER_DIST    = cfg("SteerDistance", 10)
+local SPREAD        = cfg("LandingSpread", 10)
 
 local AUTO_BOSSMOD  = cfg("AutoBossMod", true)
 local BOSSMOD_ON    = commandList(cfg("BossModOn", "/vbm ar activate VBM AI; /vbm ar activate VBM Default"))
@@ -346,7 +354,7 @@ local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local ROUTE_CAP     = 300    -- route estimate: ignore surfaces more than this above the higher end
 local PROFILE_CAP   = 600    -- straight-line flights: same, more generous (mountain ranges)
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.11.0"
+local VERSION       = "1.12.0"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"
@@ -631,12 +639,59 @@ end
 -- landing height at the flag (also used as the vnav destination)
 local function floorY(x, z) return groundY(x, z, 1024, 5) end
 
+-- Each character's own landing spot, so a party doesn't stack on one point. Two numbers
+-- from the character's name (different per character, the same every run) give its
+-- angle and distance.
+local spreadU1, spreadU2 = nil, nil
+local function spreadSeed()
+    if not spreadU1 then
+        local ok, n = pcall(function() return Entity.Player.Name end)
+        local s = (ok and n) or "?"
+        local h1, h2 = 7, 13
+        for i = 1, #s do
+            local b = s:byte(i)
+            h1, h2 = (h1 * 31 + b) % 1000003, (h2 * 37 + b * 7) % 999983
+        end
+        spreadU1, spreadU2 = h1 / 1000003, h2 / 999983
+    end
+    return spreadU1, spreadU2
+end
+
+-- A spot near (cx, cz) on the side we come from (fx, fz): this character's angle (up to
+-- 60 degrees either side) and distance (60-100% of maxR), on ground at about the height
+-- of the centre. If there's no such ground, half as far; then the centre itself.
+local function landingSpot(cx, cz, fx, fz, maxR)
+    local cy = floorY(cx, cz)
+    maxR = maxR or SPREAD
+    if maxR <= 0 or not cy then return cx, cy, cz end
+    local u1, u2 = spreadSeed()
+    local base = (fx == cx and fz == cz) and 0 or math.atan(fz - cz, fx - cx)
+    local ang = base + (u1 * 2 - 1) * math.rad(60)
+    for _, f in ipairs({ 1, 0.5 }) do
+        local r = maxR * (0.6 + 0.4 * u2) * f
+        local x, z = cx + math.cos(ang) * r, cz + math.sin(ang) * r
+        local y = floorY(x, z)
+        if y and math.abs(y - cy) < 6 then return x, y, z end
+    end
+    return cx, cy, cz
+end
+
+-- this leg's landing spot, seen from where we set off
+local function setLanding(q)
+    local x, y, z = landingSpot(target.x, target.z, q.X, q.Z)
+    leg.land = { x = x, y = y, z = z }
+    if x ~= target.x or z ~= target.z then
+        log(string.format("landing spot %.0fy from the flag", dist(x, z, target.x, target.z)))
+    end
+end
+
 -- Move to this leg's target. Never "/vnav flyflag" / "moveflag": those follow whatever
 -- flag is on the map now, which may already be the next one.
 local function goTarget(fly)
-    local pl = Entity.Player
-    local y = floorY(target.x, target.z) or (pl and pl.Position.Y) or 0
-    return moveTo(target.x, y, target.z, fly)
+    local pl, l = Entity.Player, leg.land
+    local x, z = l and l.x or target.x, l and l.z or target.z
+    local y = (l and l.y) or floorY(target.x, target.z) or (pl and pl.Position.Y) or 0
+    return moveTo(x, y, z, fly)
 end
 
 -- ----------------------- targeting -----------------------
@@ -767,7 +822,10 @@ end
 local ARRIVE_TOL = 20
 local function finish(flightStart, d0, here)
     local arrivedAt = here and now() or nil              -- here: already where we need to be
-    local dest = { x = target.x, y = floorY(target.x, target.z), z = target.z }   -- where vnav is heading
+    local l = leg.land
+    local dest = l and { x = l.x, y = l.y, z = l.z }                                 -- where vnav is heading
+                 or { x = target.x, y = floorY(target.x, target.z), z = target.z }
+    local destC = { x = target.x, z = target.z }          -- what dest is beside (flag, later the mark)
     local lastSteer, repaths = -1e9, 0
     local lastSeen, inRangeSince = -1e9, nil             -- for "mark already gone" with a flag waiting
     yield(POLL)
@@ -803,14 +861,15 @@ local function finish(flightStart, d0, here)
         if STEER and mark and not arrivedAt and now() - lastSteer > 1
            and not IPC.vnavmesh.PathfindInProgress() then
             local m = mark.Position
-            if dist(m.X, m.Z, dest.x, dest.z) >= STEER_DIST and dist(q.X, q.Z, m.X, m.Z) > 8 then
+            if dist(m.X, m.Z, destC.x, destC.z) >= STEER_DIST and dist(q.X, q.Z, m.X, m.Z) > 8 then
                 local fly = Svc.Condition[Mounted] and Player.CanFly
-                local okP, started = pcall(function() return IPC.vnavmesh.PathfindAndMoveTo(Vector3(m.X, m.Y, m.Z), fly) end)
+                local sx, sy, sz = landingSpot(m.X, m.Z, q.X, q.Z)
+                local okP, started = pcall(function() return IPC.vnavmesh.PathfindAndMoveTo(Vector3(sx, sy or m.Y, sz), fly) end)
                 lastSteer = now()
                 if okP and started ~= false then
-                    log(string.format("mark is %.0fy from %s, heading to it", dist(m.X, m.Z, dest.x, dest.z),
-                        (dest.x == target.x and dest.z == target.z) and "the flag" or "its last position"))
-                    dest = { x = m.X, y = m.Y, z = m.Z }
+                    log(string.format("mark is %.0fy from %s, heading to it", dist(m.X, m.Z, destC.x, destC.z),
+                        (destC.x == target.x and destC.z == target.z) and "the flag" or "its last position"))
+                    dest, destC = { x = sx, y = sy or m.Y, z = sz }, { x = m.X, z = m.Z }
                 end
             end
         end
@@ -1124,6 +1183,7 @@ local function handle()
     local fy = floorY(target.x, target.z)
     if d < WALK_ONLY and (fy == nil or math.abs(fy - p.Y) < 10) then
         log(string.format("%.0fy away, walking", d))
+        setLanding(p)
         waitNoPathfind()
         goTarget(false)
         finish(nil, 0)
@@ -1161,6 +1221,7 @@ local function handle()
     waitNoPathfind()
     p = Entity.Player.Position
     d = dist(p.X, p.Z, target.x, target.z)
+    setLanding(p)
 
     if not (mounted and Player.CanFly) then
         log(mounted and "can't fly here, riding" or "couldn't mount, running")
@@ -1248,11 +1309,11 @@ local function handle()
             -- When it's ready we switch onto it only if that helps: right away if the
             -- straight line is in trouble or the route is close by and ahead of us;
             -- otherwise it's kept in reserve for the first wall, or for the hand-over.
-            local flagFloorY = floorY(target.x, target.z)
+            local gx, gz, flagFloorY = leg.land.x, leg.land.z, leg.land.y   -- the landing spot
             local plan = { state = "none", start = now() }      -- none | pending | ready | joined | failed
             if PLAN_AHEAD and flagFloorY then
                 local okT, task = pcall(function()
-                    return IPC.vnavmesh.Pathfind(Vector3(p.X, p.Y, p.Z), Vector3(target.x, flagFloorY, target.z), true)
+                    return IPC.vnavmesh.Pathfind(Vector3(p.X, p.Y, p.Z), Vector3(gx, flagFloorY, gz), true)
                 end)
                 if okT and task then
                     plan.task, plan.state = task, "pending"
@@ -1464,7 +1525,7 @@ local function handle()
                         -- for the flag directly (no query) and keep waiting for the plan
                         directSent = true
                         local list = ListV3()
-                        list:Add(Vector3(target.x, flagFloorY or q.Y, target.z))
+                        list:Add(Vector3(gx, flagFloorY or q.Y, gz))
                         IPC.vnavmesh.MoveTo(list, true)
                         log("straight line done, heading for the flag while the route is planned")
                     end
@@ -1521,8 +1582,8 @@ local function handle()
                                 if along(q.X, q.Z) >= endS - 5 then
                                     local list, cy = ListV3(), q.Y + CLIMB_RETRY
                                     list:Add(Vector3(q.X, cy, q.Z))
-                                    list:Add(Vector3(target.x, cy, target.z))
-                                    list:Add(Vector3(target.x, flagFloorY or q.Y, target.z))
+                                    list:Add(Vector3(gx, cy, gz))
+                                    list:Add(Vector3(gx, flagFloorY or q.Y, gz))
                                     IPC.vnavmesh.MoveTo(list, true)
                                 else
                                     sendPath(q, true)
@@ -1550,7 +1611,7 @@ local function handle()
                 local lead = gaveUp and 0 or math.min(speed * PLAN_LEAD, math.max(0, rq - 50))
                 local hx, hz = (target.x - q.X) / math.max(rq, 1), (target.z - q.Z) / math.max(rq, 1)
                 local from = Vector3(q.X + hx * lead, q.Y, q.Z + hz * lead)
-                local floor = flagFloorY and Vector3(target.x, flagFloorY, target.z) or nil
+                local floor = flagFloorY and Vector3(gx, flagFloorY, gz) or nil
 
                 local switched, why = false, "no flag floor point"
                 local okT, task = false, nil
@@ -1885,8 +1946,9 @@ local function followLeader(baseline, radius, allowSaved)
         if not plan and now() - lastPlan > 1.5 and not IPC.vnavmesh.PathfindInProgress()
            and (not running or not dest or drift > math.max(10, d * 0.15) or destFly ~= fly) then
             lastPlan = now()
+            local sx, sy, sz = landingSpot(L.x, L.z, q.X, q.Z, math.min(SPREAD, FOLLOW_DIST * 0.7))
             local okT, task = pcall(function()
-                return IPC.vnavmesh.Pathfind(Vector3(q.X, q.Y, q.Z), Vector3(L.x, L.y, L.z), fly)
+                return IPC.vnavmesh.Pathfind(Vector3(q.X, q.Y, q.Z), Vector3(sx, sy or L.y, sz), fly)
             end)
             if okT and task then
                 plan = { task = task, fly = fly, dest = { x = L.x, z = L.z }, zone = L.zone, t0 = now() }
