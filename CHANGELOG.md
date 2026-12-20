@@ -2,6 +2,12 @@
 
 ## HuntFlag
 
+### 1.11.0
+- A flag within `MarkVisibleRange` (40 y) of you no longer moves you a few yalms. That's close enough that a mark at the flag would be visible, so the macro checks for up to 1.5 s (objects may still be loading):
+  - **A hunt mark is there:** it targets it and fights from where you stand; BossMod handles positioning.
+  - **None is there:** debug says "flag is Ny away and there's no hunt mark near it, staying put", and you don't move. Exact re-posts of that flag are ignored, as after a kill. In follow mode it goes back to following.
+  - Flags further away are handled as before. A far-away flag with no mark (e.g. "next train starts at the aetheryte") still makes you travel there.
+
 ### 1.10.1
 - Follow mode now teleports too. If the person you follow is more than 300y away and has stopped (e.g. at a FATE) or has just teleported, it makes the same comparison as for hunts: fly directly, or teleport to an aetheryte on the map first if that's at least `TeleportMarginSeconds` faster. While they're still flying somewhere, it follows by air, because it can't tell where they'll stop. It checks at most every 5s and waits 20s after a teleport before considering another.
 - Internal: route choice and teleporting moved into shared functions (hunt behaviour unchanged).

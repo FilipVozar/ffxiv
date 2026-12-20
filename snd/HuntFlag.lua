@@ -1,7 +1,7 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.10.1
+version: 1.11.0
 description: >-
   Hunt-train flag mover for A-rank trains (and, with no flag, follows your focus target, e.g. for FATEs). Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
@@ -346,7 +346,7 @@ local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local ROUTE_CAP     = 300    -- route estimate: ignore surfaces more than this above the higher end
 local PROFILE_CAP   = 600    -- straight-line flights: same, more generous (mountain ranges)
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.10.1"
+local VERSION       = "1.11.0"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"
@@ -765,8 +765,8 @@ end
 -- After the final movement command: keep working on the target until it sticks,
 -- learn flying speed on arrival, then keep trying TARGET_WAIT more seconds if needed.
 local ARRIVE_TOL = 20
-local function finish(flightStart, d0)
-    local arrivedAt = nil
+local function finish(flightStart, d0, here)
+    local arrivedAt = here and now() or nil              -- here: already where we need to be
     local dest = { x = target.x, y = floorY(target.x, target.z), z = target.z }   -- where vnav is heading
     local lastSteer, repaths = -1e9, 0
     local lastSeen, inRangeSince = -1e9, nil             -- for "mark already gone" with a flag waiting
@@ -1097,6 +1097,28 @@ local function handle()
 
     local p = Entity.Player.Position
     local d = dist(p.X, p.Z, target.x, target.z)
+
+    -- ----------------------- flag right next to us: don't move -----------------------
+    -- Close enough that a mark at the flag would be visible. If there is one, fight it from
+    -- here (BossMod handles positioning); if there isn't, there's nothing to go to.
+    -- Scan for a moment first: objects can still be loading right after arriving.
+    if d <= VISIBLE_RANGE then
+        local mark = nil
+        for _ = 1, 15 do
+            if superseded() or legInterrupted() then return end
+            local okM, m = pcall(findMark)
+            if okM and m then mark = m break end
+            yield(POLL)
+        end
+        if mark then
+            log(string.format("flag is %.0fy away and the mark is here: engaging without moving", d))
+            finish(nil, 0, true)
+        else
+            log(string.format("flag is %.0fy away and there's no hunt mark near it, staying put", d))
+            leg.killed, leg.notFound = true, true
+        end
+        return
+    end
 
     -- ----------------------- short hop: just walk -----------------------
     local fy = floorY(target.x, target.z)
