@@ -660,17 +660,19 @@ end
 -- A spot near (cx, cz) on the side we come from (fx, fz): this character's angle (up to
 -- 60 degrees either side) and distance (60-100% of maxR), on ground at about the height
 -- of the centre. If there's no such ground, half as far; then the centre itself.
-local function landingSpot(cx, cz, fx, fz, maxR)
-    local cy = floorY(cx, cz)
+-- refY: the centre's own height (a mark or a player): the floor is looked up from there,
+-- not from the top (which would find e.g. a bridge deck above them).
+local function landingSpot(cx, cz, fx, fz, maxR, refY)
+    local cy = refY and groundY(cx, cz, refY + 5, 5) or floorY(cx, cz)
     maxR = maxR or SPREAD
-    if maxR <= 0 or not cy then return cx, cy, cz end
+    if maxR <= 0 or not cy then return cx, refY or cy, cz end
     local u1, u2 = spreadSeed()
     local base = (fx == cx and fz == cz) and 0 or math.atan(fz - cz, fx - cx)
     local ang = base + (u1 * 2 - 1) * math.rad(60)
     for _, f in ipairs({ 1, 0.5 }) do
         local r = maxR * (0.6 + 0.4 * u2) * f
         local x, z = cx + math.cos(ang) * r, cz + math.sin(ang) * r
-        local y = floorY(x, z)
+        local y = groundY(x, z, cy + 8, 2)
         if y and math.abs(y - cy) < 6 then return x, y, z end
     end
     return cx, cy, cz
@@ -863,7 +865,7 @@ local function finish(flightStart, d0, here)
             local m = mark.Position
             if dist(m.X, m.Z, destC.x, destC.z) >= STEER_DIST and dist(q.X, q.Z, m.X, m.Z) > 8 then
                 local fly = Svc.Condition[Mounted] and Player.CanFly
-                local sx, sy, sz = landingSpot(m.X, m.Z, q.X, q.Z)
+                local sx, sy, sz = landingSpot(m.X, m.Z, q.X, q.Z, nil, m.Y)
                 local okP, started = pcall(function() return IPC.vnavmesh.PathfindAndMoveTo(Vector3(sx, sy or m.Y, sz), fly) end)
                 lastSteer = now()
                 if okP and started ~= false then
@@ -1158,23 +1160,38 @@ local function handle()
     local d = dist(p.X, p.Z, target.x, target.z)
 
     -- ----------------------- flag right next to us: don't move -----------------------
-    -- Close enough that a mark at the flag would be visible. If there is one, fight it from
-    -- here (BossMod handles positioning); if there isn't, there's nothing to go to.
-    -- Scan for a moment first: objects can still be loading right after arriving.
+    -- Close enough that a mark at the flag would be visible. If there is one, fight it (from
+    -- here when it's close and we're on the ground; otherwise go to a spot beside it). If
+    -- there isn't, there's nothing to go to. Scan for a moment first: objects can still be
+    -- loading right after arriving (longer if we've just come from another zone).
     if d <= VISIBLE_RANGE then
+        waitNoPathfind()
+        if IPC.vnavmesh.IsRunning() then IPC.vnavmesh.Stop() end    -- e.g. still flying from the last leg
         local mark = nil
-        for _ = 1, 15 do
+        local scans = (leg.startZone ~= target.zone) and 30 or 15
+        for _ = 1, scans do
             if superseded() or legInterrupted() then return end
             local okM, m = pcall(findMark)
             if okM and m then mark = m break end
             yield(POLL)
         end
-        if mark then
-            log(string.format("flag is %.0fy away and the mark is here: engaging without moving", d))
-            finish(nil, 0, true)
-        else
+        if not mark then
             log(string.format("flag is %.0fy away and there's no hunt mark near it, staying put", d))
             leg.killed, leg.notFound = true, true
+            return
+        end
+        local okD, md = pcall(function() return mark.DistanceTo end)
+        md = okD and md or math.huge
+        if md <= 30 and not Svc.Condition[Flying] then
+            log(string.format("flag is %.0fy away and the mark is here (%.0fy): engaging without moving", d, md))
+            finish(nil, 0, true)
+        else
+            local m = mark.Position
+            local x, y, z = landingSpot(m.X, m.Z, p.X, p.Z, nil, m.Y)
+            leg.land = { x = x, y = y, z = z }
+            log(string.format("flag is %.0fy away, the mark is %.0fy away: going next to it", d, md))
+            goTarget(Svc.Condition[Mounted] and Player.CanFly)
+            finish(nil, 0)
         end
         return
     end
@@ -1231,7 +1248,7 @@ local function handle()
     end
 
     local flightStart = now()
-    local d0 = d
+    local d0 = leg.land and dist(p.X, p.Z, leg.land.x, leg.land.z) or d   -- flown to the landing spot
 
     if d <= NAV_RANGE then
         log(string.format("%.0fy, vnav plans the whole flight", d))
@@ -1829,7 +1846,7 @@ local function followLeader(baseline, radius, allowSaved)
         -- focus moved to another player: follow them instead
         local okF2, fo2 = pcall(function() return Entity.FocusTarget end)
         if okF2 and isPlayer(fo2) and fo2.Name ~= name and fo2.Name ~= me then
-            name, lastNote, currentLeader = fo2.Name, nil, fo2.Name
+            name, lastNote, currentLeader, trail = fo2.Name, nil, fo2.Name, {}
             saveLeader(name)
             log("now following " .. name)
         end
@@ -1935,8 +1952,8 @@ local function followLeader(baseline, radius, allowSaved)
             if aeth then
                 log(string.format("%s is %.0fy away: teleporting to %s (%.0fs, flying %.0fs)", name, d, aname, atime, direct))
                 plan, dest, holding = nil, nil, false
-                teleportTo(aeth)
-                lastTp, trail, lastNote = now(), {}, nil
+                local went = teleportTo(aeth)
+                lastTp, trail, lastNote = now() + (went and 0 or 100), {}, nil   -- didn't go: don't retry for 2 min
                 return
             end
         end
@@ -1946,7 +1963,12 @@ local function followLeader(baseline, radius, allowSaved)
         if not plan and now() - lastPlan > 1.5 and not IPC.vnavmesh.PathfindInProgress()
            and (not running or not dest or drift > math.max(10, d * 0.15) or destFly ~= fly) then
             lastPlan = now()
-            local sx, sy, sz = landingSpot(L.x, L.z, q.X, q.Z, math.min(SPREAD, FOLLOW_DIST * 0.7))
+            -- beside them on the ground; straight to them if they're in the air
+            local sx, sy, sz = L.x, L.y, L.z
+            local gy = groundY(L.x, L.z, L.y + 5, 5)
+            if gy and L.y - gy <= 3 then
+                sx, sy, sz = landingSpot(L.x, L.z, q.X, q.Z, math.min(SPREAD, FOLLOW_DIST * 0.7), L.y)
+            end
             local okT, task = pcall(function()
                 return IPC.vnavmesh.Pathfind(Vector3(q.X, q.Y, q.Z), Vector3(sx, sy or L.y, sz), fly)
             end)

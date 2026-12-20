@@ -8,6 +8,14 @@
   - The macro checks there's ground at about the flag's height there, falls back to half the distance, then to the flag itself.
   - The same applies when it steers to the mark (it lands beside the mark, not on it) and in follow mode (it stops beside the leader).
   - BossMod still positions you for the fight; this only changes where you land.
+  - Beside a mark or a player, the spot is at their level (not on a bridge deck above them). A leader in the air is followed straight to where they are.
+- Fixes to 1.11.0's close-flag rule, from a review:
+  - A flight still under way (e.g. after switching to a new flag mid-leg) is stopped, instead of carrying you past the flag. With the mark there, this used to end the fight as a false kill.
+  - The macro fights without moving only when the mark is within 30 y and you're on the ground. Otherwise it goes to a spot beside the mark. It also scans 3 s instead of 1.5 s right after arriving from another zone.
+- Fixes to 1.10.1's follow-mode teleport:
+  - A teleport that doesn't start isn't retried for 2 minutes (it was every 20 s).
+  - Switching the focus target doesn't make the new person look like they've just teleported.
+- Flying speed is now learned over the distance actually flown to the landing spot.
 
 ### 1.11.0
 - A flag within `MarkVisibleRange` (40 y) of you no longer moves you a few yalms. That's close enough that a mark at the flag would be visible, so the macro checks for up to 1.5 s (objects may still be loading):
