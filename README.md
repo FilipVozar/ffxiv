@@ -78,3 +78,7 @@ Learned timings are stored in `%TEMP%\snd_hunt_learned.txt`. Delete that file to
 ### Disclaimer
 
 Third-party plugins and automation are against the FINAL FANTASY XIV Terms of Service. Use at your own risk, and stay at your keyboard.
+
+### Development
+
+The macro is tested in a simulator, without the game: `pip install -r tests/requirements.txt`, then `python3 -m pytest tests`. [`CLAUDE.md`](CLAUDE.md) describes the tools, how the macro is built, and what to know about SND and vnavmesh before changing it.

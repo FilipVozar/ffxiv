@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Thousands of random runs: loading screens, vanishing marks, failing routes, changing flags.
+Checks that the macro never crashes or hangs, and that BossMod is off and vnav stopped when a
+run ends. It doesn't check that the macro does the right thing: that's pytest and train.py.
+
+    python3 tests/fuzz.py                      5,000 runs of the working copy (about a minute)
+    python3 tests/fuzz.py -n 20000 --seed 7    more runs, other seeds
+    python3 tests/fuzz.py --macro b4c1987      another version
+    python3 tests/fuzz.py --show 1279          print one run
+"""
+import argparse
+import collections
+import multiprocessing as mp
+import pathlib
+import random
+import shutil
+import sys
+import tempfile
+
+import simlib
+
+ROUTES = {
+    "ok": "return mkRoute({Vector3(f.X, f.Y, f.Z), Vector3((f.X + to.X) / 2, 80, 40), Vector3(to.X, to.Y, to.Z)})",
+    "detour": "return mkRoute({Vector3(f.X, f.Y, f.Z), Vector3(f.X - 100, 60, 250), Vector3((f.X + to.X) / 2, 60, 300), Vector3(to.X, to.Y, to.Z)})",
+    "short": "return mkRoute({Vector3(to.X, to.Y, to.Z)})",
+    "unreadable": "return { Count = 3, items = {} }",
+    "none": "return nil",
+}
+
+
+def scenario(r):
+    """Random settings, world and events. Returns what run() needs."""
+    cfg = {}
+    for p, k, v in ((.25, "NewFlagMidLeg", "Switch immediately"), (.2, "PlanAhead", False), (.2, "LandingSpread", 0),
+                    (.2, "AutoTarget", False), (.1, "AutoBossMod", False), (.1, "WalkOnly", 80)):
+        if r.random() < p:
+            cfg[k] = v
+    seconds = r.choice([120, 200, 300])
+    ids = iter(range(2, 99))
+
+    def mob(x, z):
+        n = next(ids)
+        return f'addMob({r.randrange(10)}, "M{n}", {10 + n}, {z}, {x}, 100)'
+
+    fx = r.choice([5, 30, 60, 300, 900, 1500, -1200])
+    lua = [f"Flag.XFloat = {fx}; Flag.YFloat = {r.choice([0, 0, 80])}; Flag.TerritoryId = {r.choice([100, 100, 100, 200])}",
+           f"Instances.Map.IsFlagMarkerSet = {r.choice(['true', 'true', 'false'])}"]
+    if r.random() < .8:
+        lua.append(mob(fx + r.randint(-50, 50), 100))
+
+    def event():
+        k = r.random()
+        if k < .20:
+            x, z = r.choice([fx, fx + 3, fx + 40, fx + r.randint(-1500, 1500)]), r.choice([100, 100, 200])
+            return (f"Instances.Map.IsFlagMarkerSet = true; Flag.XFloat = {x}; Flag.TerritoryId = {z}; "
+                    + (mob(x + r.randint(-60, 60), z) if r.random() < .7 else ""))
+        if k < .40: return "for _, m in pairs(mobs) do m.CurrentHp = 0 end"
+        if k < .47: return "for i in pairs(mobs) do mobs[i] = nil end"
+        if k < .60:
+            return (f"playerGone = {r.choice(['true', 'false'])}; loading = true; moving = false; wps = {{}}; "
+                    f"at(clock + {r.uniform(.2, 8):.1f}, function() playerGone = false; loading = false; zone = {r.choice([100, 200])} end)")
+        if k < .66: return f"combatUntil = clock + {r.randint(1, 40)}"
+        if k < .72: return "Instances.Map.IsFlagMarkerSet = false"
+        if k < .80:
+            return (f"leader.x = {r.randint(-1500, 1500)}; leader.y = {r.choice([60, 60, 100])}; "
+                    f"leader.loaded = {r.choice(['true', 'false'])}; leader.zone = {r.choice(['nil', 'nil', '200'])}")
+        if k < .87: return f"leader.combat = {r.choice(['true', 'false'])}; leader.tgt = mobs[1]"
+        if k < .92: return f"readFail = clock + {r.uniform(.1, 2):.1f}"
+        if k < .96: return "moving = false; wps = {}"
+        return f"focusOn = {r.choice(['true', 'false'])}"
+
+    for _ in range(r.randint(2, 14)):
+        lua.append(f"at({r.uniform(0, seconds * .8):.2f}, function() {event()} end)")
+
+    world = [f"usePlanner({r.choice([0, .5, 4, 12, 40])}, function(f, to) {ROUTES[r.choice(['ok', 'ok', 'none', 'detour', 'short', 'unreadable'])]} end)"]
+    if r.random() < .5:
+        world.append("useAetheryte(1450)")
+        if r.random() < .33:
+            world.append("Actions.Teleport = function() end")  # the cast never starts
+    if r.random() < .5:
+        world.append("wallBlock = function(x, z) return x >= 600 and x <= 615 and z < 120 end")
+    world.append(f"""IPC.vnavmesh.PointOnFloor = function(p)
+        local h = 60 + {r.choice([0, 0, 120])} * math.max(0, math.sin(p.X / 90))
+        if {r.choice(['true', 'false'])} and math.floor(p.X / 70) % 5 == 0 then return nil end
+        if h > p.Y then h = 60 end
+        return Vector3(p.X, h, p.Z) end""")
+    lua.append(f"""
+        local mt = getmetatable(Entity); local o = mt.__index
+        mt.__index = function(t, k) if type(k) == "number" and readFail and clock < readFail then error("read failed") end return o(t, k) end
+        local cm = getmetatable(Svc.Condition); local oc = cm.__index
+        cm.__index = function(t, k) if k == 4 then return clock >= {r.choice(['-1', '3', '1e9'])} end return oc(t, k) end""")
+    return dict(cfg=cfg, seconds=seconds, world="\n".join(world), events="\n".join(lua), leader=r.choice([20, 200, 600, -900]),
+                flight3d=r.random() < .6, saved=r.random() < .5)
+
+
+def run(seed, macro):
+    s = scenario(random.Random(seed))
+    d = tempfile.mkdtemp(prefix="huntflag_")
+    try:
+        if s["saved"]:
+            pathlib.Path(d, "snd_hunt_follow.txt").write_text(f"{simlib.LEADER_NAME}\t0")
+        lua, g = simlib.new_game(d, macro, s["cfg"])
+        if s["flight3d"]:
+            lua.execute(simlib.SIM["flight3d"])
+        lua.execute(s["world"])
+        g.LX = s["leader"]
+        lua.execute(simlib.SIM["leader"])
+        lua.execute(s["events"])
+        lua.execute(f'startRun("run1") for i = 1, 20 * {s["seconds"]} do tick() if runs[1].done then break end end')
+        res = simlib.Result(g)
+        problems = [line.split(":", 2)[-1].strip() for line in res.lines if "ERROR" in line][:1]
+        if g.runs[1].done and not problems:
+            lua.execute("stopRun() for i = 1, 60 do tick() end")
+            problems += ["BossMod left on"] * bool(g.bossOn) + ["vnav left running"] * bool(g.moving)
+        return seed, problems, res
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def job(args):
+    seed, problems, res = run(*args)
+    return seed, problems, {k: res.count(w) for k, w in dict(kills="(mark dead)", hunts="hunting it", follows="following " + simlib.LEADER_NAME,
+                                                            routes="planned route ready", teleports="teleport took").items()}
+
+
+def main():
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument("-n", type=int, default=5000)
+    a.add_argument("--seed", type=int, default=0, help="first seed")
+    a.add_argument("--macro", help="file or git revision")
+    a.add_argument("--show", type=int, metavar="SEED")
+    a = a.parse_args()
+    macro = simlib.load_macro(a.macro)
+    if a.show is not None:
+        _, problems, res = run(a.show, macro)
+        print(res.text, "\nproblems:", problems or "none")
+        return
+    seen, found, first = collections.Counter(), collections.Counter(), {}
+    with mp.Pool() as pool:
+        for seed, problems, counts in pool.imap(job, ((s, macro) for s in range(a.seed, a.seed + a.n)), chunksize=25):
+            seen.update(counts)
+            for p in problems:
+                found[p] += 1
+                first.setdefault(p, seed)
+    print(f"{a.n} runs. What happened in them: {dict(seen)}")
+    print("problems:", sum(found.values()))
+    for p, n in found.most_common():
+        print(f"  {n:5}x  e.g. --show {first[p]}  {p}")
+    sys.exit(bool(found))
+
+
+if __name__ == "__main__":
+    main()
