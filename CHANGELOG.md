@@ -2,6 +2,25 @@
 
 ## HuntFlag
 
+### 1.13.0
+Fixes from a full review of the macro. Each problem was reproduced on 1.12.0 first.
+- **Hunts**
+  - **The right A rank.** With both of a zone's A ranks near the flag, the macro stuck with whichever loaded in first on the way, even if it was the wrong one. It now changes over if one turns up closer to the flag. A mark that was at the flag and got pulled away stays the target.
+  - No crash when a loading screen starts while mounting, or during any other step.
+  - Re-announcements of a flag that are a bit off (e.g. 30 y) stay ignored after the kill. Before, follow mode flew back to the dead mark's spot right away, and so did a new run within `DuplicateMemory`. A flag with another living mark at it still counts as new.
+  - After each kill only that mark's flags are remembered (plus what's still on the map), so a new mark at a spot from earlier in the train isn't ignored.
+  - A flag in a zone you never got to is no longer ignored when it's posted again during the next hunt.
+  - The "don't move for a flag right next to you" rule also applies while you're still in combat, and to a flag next to the aetheryte you've just teleported to. After a loading screen it waits up to `TargetWait` for the mark to load in.
+  - A mark under a bridge or overhang: the macro now goes to the mark's own level instead of landing on top.
+  - A mark that can't be read or seen for a moment no longer counts as dead (BossMod went off mid-fight). It has to be missing for a second.
+  - If the next flag is in another zone, the macro stops flying while it waits, so it doesn't cancel the teleport.
+  - After a loading screen within the same zone (e.g. a Return), it stops the old path and mounts again instead of running the rest on foot.
+- **Follow mode**
+  - It finishes landing beside someone who's on the ground before it stops or joins the fight, instead of hovering. If it can't land within 12 s, it carries on from the air.
+  - An old flag in another zone no longer blocks following forever. The macro still waits for the teleport first (15 min) and now says so in debug.
+- During a fight the macro looks the mark up directly instead of scanning the whole object table 4 times a second.
+- Internal: route reading, route joining and the long flight are now shared functions; one list of flags already dealt with instead of three.
+
 ### 1.12.0
 - A party running the macro no longer lands on one point. Each character lands on its own spot near the flag (`LandingSpread`, 10 y; 0 = the exact spot as before):
   - The spot is on the side you come from, so nobody overshoots the mark. It's at the character's own angle (up to 60° either side of the approach) and distance (6–10 y). Both come from the character's name, so they differ between characters and stay the same every run.
