@@ -6,7 +6,8 @@ run ends. It doesn't check that the macro does the right thing: that's pytest an
     python3 tests/fuzz.py                      5,000 runs of the working copy (about a minute)
     python3 tests/fuzz.py -n 20000 --seed 7    more runs, other seeds
     python3 tests/fuzz.py --macro b4c1987      another version
-    python3 tests/fuzz.py --show 1279          print one run
+    python3 tests/fuzz.py --cliffs             marks close by among cliffs and rocks, often on foot
+    python3 tests/fuzz.py --show 1279          print one run (add --cliffs if it was one of those)
 """
 import argparse
 import collections
@@ -93,8 +94,59 @@ def scenario(r):
                 flight3d=r.random() < .6, saved=r.random() < .5)
 
 
-def run(seed, macro):
-    s = scenario(random.Random(seed))
+CLIFFS = """
+    local levels = {}
+    function levelAt(x, z)
+        local k = math.floor((x + z * 0.4) / 14) .. "," .. math.floor((z - x * 0.3) / 17)
+        if levels[k] == nil then levels[k] = ({ 60, 60, 60, 64, 67, 72 })[random(6)] end
+        return levels[k]
+    end"""
+ROCKS = """
+    local rocks, spots = {}, {}
+    function levelAt(x, z)
+        for _, m in pairs(mobs) do if (x - m.Position.X)^2 + (z - m.Position.Z)^2 < 5 then return 60 end end
+        local cx, cz = math.floor(x / 9), math.floor(z / 9)
+        for i = cx - 1, cx + 1 do for j = cz - 1, cz + 1 do
+            local k = i .. "," .. j
+            if rocks[k] == nil then rocks[k] = random(100) < 45 and { (i + random()) * 9, (j + random()) * 9, 0.4 + random() * 0.9 } or false end
+            local c = rocks[k]
+            if c and (x - c[1])^2 + (z - c[2])^2 < c[3]^2 then return nil end
+        end end
+        return 60 + 4 * math.sin(x / 23) * math.cos(z / 19)
+    end"""
+
+
+def cliff_scenario(r):
+    """A mark 10-60 y away, with cliffs or rocks around, and events while mounting, flying and landing."""
+    x = r.uniform(10, 60)
+    cfg = {"NewFlagMidLeg": "Switch immediately"} if r.random() < .2 else {}
+    lua = [f"math.randomseed({r.randrange(10 ** 6)}); random = math.random", r.choice([CLIFFS, CLIFFS, ROCKS]),
+           f"mounted = {r.choice(['true', 'false', 'false'])}; Player.CanFly = {r.choice(['true'] * 6 + ['false'])}; combatUntil = {r.choice([-1, -1, -1, 5, 15])}",
+           f"Flag.XFloat = {x + r.uniform(-4, 4)}; addMob(1, 'Mark1', 11, 100, {x}, 100)",
+           f"useTerrain(levelAt); mobs[1].Position = Vector3({x}, levelAt({x}, 0) or 60, 0)",
+           # it dies 20 s after the fight started
+           "local oy = yield; yield = function(c) if c:find('ar activate', 1, true) then at(clock + 20, function() if mobs[1] then mobs[1].CurrentHp = 0 end end) end return oy(c) end"]
+    def event():
+        k = r.random()
+        if k < .20: return f"combatUntil = clock + {r.uniform(.5, 20):.1f}"
+        if k < .35:
+            return (f"playerGone = {r.choice(['true', 'false'])}; loading = true; moving = false; wps = {{}}; "
+                    f"at(clock + {r.uniform(.2, 4):.1f}, function() playerGone = false; loading = false end)")
+        if k < .50: return "if mobs[1] then mobs[1].CurrentHp = 0 end"
+        if k < .60: return "mobs[1] = nil"
+        if k < .80:
+            to = r.uniform(-15, 45)
+            return f"if mobs[1] then mobs[1].Position = Vector3({to}, levelAt({to}, 0) or 60, 0) end"
+        if k < .90: return f"Flag.XFloat = {r.choice([300, 40, -60])}"
+        return "moving = false; wps = {}"
+
+    for _ in range(r.randint(0, 4)):
+        lua.append(f"at({r.uniform(0, 14):.2f}, function() {event()} end)")
+    return dict(cfg=cfg, seconds=150, world=simlib.SIM["onfoot"], events="\n".join(lua), leader=None, flight3d=False, saved=False)
+
+
+def run(seed, macro, cliffs=False):
+    s = (cliff_scenario if cliffs else scenario)(random.Random(seed))
     d = tempfile.mkdtemp(prefix="huntflag_")
     try:
         if s["saved"]:
@@ -103,8 +155,9 @@ def run(seed, macro):
         if s["flight3d"]:
             lua.execute(simlib.SIM["flight3d"])
         lua.execute(s["world"])
-        g.LX = s["leader"]
-        lua.execute(simlib.SIM["leader"])
+        if s["leader"] is not None:
+            g.LX = s["leader"]
+            lua.execute(simlib.SIM["leader"])
         lua.execute(s["events"])
         lua.execute(f'startRun("run1") for i = 1, 20 * {s["seconds"]} do tick() if runs[1].done then break end end')
         res = simlib.Result(g)
@@ -112,6 +165,8 @@ def run(seed, macro):
         if g.runs[1].done and not problems:
             lua.execute("stopRun() for i = 1, 60 do tick() end")
             problems += ["BossMod left on"] * bool(g.bossOn) + ["vnav left running"] * bool(g.moving)
+        elif cliffs and not g.runs[1].done:
+            problems.append(f"still going after {s['seconds']} s")
         return seed, problems, res
     finally:
         shutil.rmtree(d, ignore_errors=True)
@@ -120,24 +175,26 @@ def run(seed, macro):
 def job(args):
     seed, problems, res = run(*args)
     return seed, problems, {k: res.count(w) for k, w in dict(kills="(mark dead)", hunts="hunting it", follows="following " + simlib.LEADER_NAME,
-                                                            routes="planned route ready", teleports="teleport took").items()}
+                                                            routes="planned route ready", teleports="teleport took", stuck="not getting any closer",
+                                                            landed_wrong="landed where", close_but_unreachable="not a straight walk").items()}
 
 
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("-n", type=int, default=5000)
     a.add_argument("--seed", type=int, default=0, help="first seed")
+    a.add_argument("--cliffs", action="store_true", help="marks close by among cliffs and rocks")
     a.add_argument("--macro", help="file or git revision")
     a.add_argument("--show", type=int, metavar="SEED")
     a = a.parse_args()
     macro = simlib.load_macro(a.macro)
     if a.show is not None:
-        _, problems, res = run(a.show, macro)
+        _, problems, res = run(a.show, macro, a.cliffs)
         print(res.text, "\nproblems:", problems or "none")
         return
     seen, found, first = collections.Counter(), collections.Counter(), {}
     with mp.Pool() as pool:
-        for seed, problems, counts in pool.imap(job, ((s, macro) for s in range(a.seed, a.seed + a.n)), chunksize=25):
+        for seed, problems, counts in pool.imap(job, ((s, macro, a.cliffs) for s in range(a.seed, a.seed + a.n)), chunksize=25):
             seen.update(counts)
             for p in problems:
                 found[p] += 1

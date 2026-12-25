@@ -2,6 +2,17 @@
 
 ## HuntFlag
 
+### 1.14.0
+- **No more landing under (or on top of) a cliff.** The landing spot only had to be within 6 y of the mark's height, so with a mark on the edge of a small cliff you could land just below it, out of sight and out of reach. Now it has to be a straight walk from the spot to the mark, over ground that's on vnavmesh's mesh. That covers cliffs, ledges, walls and rocks.
+  - If your own spot doesn't qualify, the macro tries other directions around the mark (also behind it), then closer to it, then the mark's own position. It keeps a yalm away from edges.
+  - Once the mark is visible, the macro checks the spot it's flying to and changes course if needed, however small the height difference is.
+  - After landing it checks again, and moves next to the mark if it can't walk there from where you are (at most twice). If you're on foot, it mounts first, so it can fly up.
+  - A mark near a close flag is only fought from where you stand if you can walk to it. Otherwise the macro mounts and flies next to it.
+  - Follow mode does the same next to the person you follow, also on foot. It never holds up a fight that's already going on.
+  - Once the fight has started, positioning is BossMod's job as before. If the mark gets pulled up or down a cliff then, the macro doesn't step in.
+- **No more hanging on a spot vnavmesh can't reach** (inside a rock, or up a ledge while on foot). vnavmesh keeps trying forever, and the macro waited up to 5 minutes before fighting. Now it notices after 3 seconds without getting closer. Near the mark it fights from there; further away and on foot it mounts and flies (after combat, if you're in one).
+- **The flag's height is right on slopes and next to cliffs.** The lookup could return ground up to 27 y too high, so you flew to a point in the air and changed course once the mark was visible.
+
 ### 1.13.0
 Fixes from a full review of the macro. Each problem was reproduced on 1.12.0 first.
 - **Hunts**

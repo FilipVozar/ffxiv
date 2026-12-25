@@ -18,7 +18,7 @@ import lupa.lua54 as lupa  # SND runs Lua 5.4; plain `import lupa` may pick anot
 
 TESTS = pathlib.Path(__file__).resolve().parent
 REPO = TESTS.parent
-SIM = {n: (TESTS / "sim" / f"{n}.lua").read_text() for n in ("game", "leader", "flight3d")}
+SIM = {n: (TESTS / "sim" / f"{n}.lua").read_text() for n in ("game", "leader", "flight3d", "onfoot")}
 LEADER_NAME = "Test Leader"
 
 # logs movement commands next to the chat lines (for HUNTFLAG_RECORD)
@@ -84,7 +84,7 @@ class Result:
 
 
 def play(setup="", *, leader=None, focus=True, before="", flight3d=False, flag=True,
-         saved_leader=None, last_flag=None, cfg=None, until=300, stop_after=0):
+         saved_leader=None, last_flag=None, cfg=None, until=300, stop_after=0, world=None, macro=None):
     """Run one scenario until the macro ends (but at least stop_after), or for `until` seconds.
 
     setup         Lua that sets the scene, run after everything is loaded
@@ -94,6 +94,8 @@ def play(setup="", *, leader=None, focus=True, before="", flight3d=False, flag=T
     flag          is there a flag on the map at the start?
     saved_leader  age in seconds of the "followed last time" file
     last_flag     content of the previous run's flag file: "zone x z time killed"
+    macro         the macro's text; default: the working copy or HUNTFLAG_MACRO
+    world         function(lua, globals) that builds the world, for things Lua can't do
     """
     tempdir = tempfile.mkdtemp(prefix="huntflag_")
     try:
@@ -101,11 +103,13 @@ def play(setup="", *, leader=None, focus=True, before="", flight3d=False, flag=T
             pathlib.Path(tempdir, "snd_hunt_follow.txt").write_text(f"{LEADER_NAME}\t{-saved_leader}")
         if last_flag:
             pathlib.Path(tempdir, "snd_hunt_lastflag.txt").write_text(last_flag)
-        lua, g = new_game(tempdir, cfg=cfg)
+        lua, g = new_game(tempdir, macro=macro, cfg=cfg)
         if not flag:
             lua.execute("Instances.Map.IsFlagMarkerSet = false")
         if flight3d:
             lua.execute(SIM["flight3d"])
+        if world:
+            world(lua, g)
         lua.execute(before)
         if leader is not None:
             g.LX, g.FOCUS = leader, focus

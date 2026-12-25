@@ -10,10 +10,12 @@ FINAL FANTASY XIV macros by Filip. The one that matters is **HuntFlag** (`snd/Hu
 
 ```
 pip install -r tests/requirements.txt
-python3 -m pytest -q tests                    # ~100 scenarios, seconds
+python3 -m pytest -q tests                    # ~140 scenarios, half a minute
 python3 tests/train.py HEAD                   # whole hunt trains: % of called marks fought, HEAD vs working copy
 python3 tests/fuzz.py                         # random runs: no crash, no hang, BossMod and vnav off at the end
+python3 tests/fuzz.py --cliffs                # the same for marks close by among cliffs and rocks, often on foot
 python3 tests/compare.py HEAD                 # exactly which scenarios behave differently from HEAD
+python3 tests/realmesh.py HEAD                # landing next to cliffs, rocks and on hills, on a real navmesh
 HUNTFLAG_MACRO=b4c1987 python3 -m pytest -q tests     # run the tests against any older version
 ```
 
@@ -21,12 +23,14 @@ HUNTFLAG_MACRO=b4c1987 python3 -m pytest -q tests     # run the tests against an
 
 Reference values: `train.py -n 500 --seed 20000` gives 99.9% for 1.13.0 and 97-98% for 1.12.0 (`b4c1987`). The remaining misses are the known limit below.
 
-**What the simulator doesn't know** (`tests/sim/game.lua`): the ground is flat at Y=60 unless a scenario changes it, flying is 2D at a constant 40 y/s (3D only with `flight3d=True`), and vnavmesh is idealised. It can't prove anything about real landings, targeting range, BossMod or teleport timing. For those, ask Filip to try it in game and paste the debug log.
+`realmesh.py -n 100` gives 100% "can walk to it" on all terrain for 1.14.0, and 32% next to cliffs for 1.13.0 (`5cb52d4`). The first run downloads and compiles Recast (needs git, g++ and network, about a minute). Until then pytest skips `test_realmesh.py`.
+
+**What the simulator doesn't know** (`tests/sim/game.lua`): the ground is flat at Y=60 unless a scenario changes it, flying is 2D at a constant 40 y/s (3D only with `flight3d=True`), and vnavmesh is idealised. `useTerrain(levelAt)` gives cliffs, rocks and holes, but its mesh is *better behaved than the real one*: the first 1.14.0 passed every test here and still landed in the wrong place in about half of the cliff cases on a real mesh. So check anything that asks vnav about the ground with `realmesh.py`. That uses the real library and vnavmesh's lookup code, but on generated terrain that's much rougher than the game's. So its numbers are for comparing versions; they don't say how often it happens in game. Neither proves anything about real landings, targeting range, BossMod or teleport timing. For those, ask Filip to try it in game and paste the debug log.
 
 ## Changing the macro
 
 1. **Reproduce first.** Write the scenario, see it fail on the current version, then fix. Filip doesn't read the code, so the tests are what shows a change is right.
-2. Run all four tools. For a pure refactor, `compare.py HEAD` must show 0 differences; for a fix, only the scenarios you meant to change.
+2. Run all five tools. For a pure refactor, `compare.py HEAD` must show 0 differences; for a fix, only the scenarios you meant to change.
 3. Get an independent review (a subagent that didn't write the change) of anything beyond a trivial edit. Reviews have caught a serious regression more than once, including one the whole test suite missed.
 4. Bump the version in **two places** in the file (metadata `version:` and `VERSION`), add a `CHANGELOG.md` entry, and update `README.md` if behaviour or settings changed.
 5. **Pushing to `main` is the release.** SND auto-updates everyone from there the next time the plugin loads. Commit locally, tell Filip what changes for him, and push only after he says so.
@@ -67,6 +71,9 @@ Checked in the source of [SND](https://github.com/Jaksuhn/SomethingNeedDoing) (`
 - It plans from where you were when asked and then follows the route from its first point, never skipping waypoints (it counts one as reached within 0.25 y). If you kept moving, you fly back. That's why routes are joined at the nearest point.
 - If its search gives up, it still appends the destination: the last segment then cuts through terrain (see "partial" in `flyLong`).
 - `PointOnFloor(p)` returns the highest floor at or below `p.Y`, so from high up it finds bridge decks. Pass the real height if you know it.
+- **`PointOnFloor` is not exact.** It looks at every polygon whose *bounding box* touches the search box and takes the nearest point of each, so the result can be yalms away sideways and far too high (27 y on a slope). Fine for "how high is the terrain around here", wrong for "is there ground here". For that use `NearestPoint(p, halfExtentXZ, halfExtentY)` and check how far away the result is, as in `groundNear` and `floorY`.
+- vnav counts a route as done only within 0.25 y of the last point, in 3D. A point it can't touch (inside a rock, up a ledge on foot) keeps `IsRunning()` true forever. That's what the stall check in `finish()` is for.
+- The mesh has only walkable ground (slope up to 55 degrees, in practice with holes from about 46; steps up to 0.5 y) and stops 0.5 y short of walls, rocks and ledges, on both sides. So every obstacle leaves a gap of about 1 y.
 - `IsReady()` means *a* mesh is loaded, maybe still the previous zone's: use `navmeshMatchesHere()`.
 - Never use `/vnav flyflag` or `moveflag`: they follow whatever flag is on the map now.
 
@@ -78,12 +85,14 @@ Checked in the source of [SND](https://github.com/Jaksuhn/SomethingNeedDoing) (`
 - After a kill only exact re-posts (5 y) are ignored; before it, anything within `DuplicateLeeway` (100 y). The zone's other A rank can be close by.
 - Only the last leg's flags stay settled (plus what's on the map). Remembering more skipped new marks at the same spawn point.
 - With both A ranks near the flag, the one closest to it wins, even if the other loaded in first.
+- A landing spot must be a straight walk from the mark (`walkable`, `walkLine`), because BossMod walks straight and needs line of sight. Comparing heights isn't enough: that's how we landed under small cliffs.
 - Cross-zone travel and mounting in follow mode belong to other plugins.
 
 ## Known limits and open ideas
 
 - A new mark within 5 y of one killed in the last `DuplicateMemory` seconds is taken for a re-post, e.g. in the next instance of a zone. The macro can't tell instances apart.
 - A far-away flag with no mark ("next train starts here") still makes you fly there. Accepted for now.
+- During the fight BossMod positions the character. If the mark is pulled up or down a cliff then, the macro doesn't help.
 - An old flag in another zone is waited for (15 min) before following starts. Clearing the flag first avoids it.
 - Follow mode, in a FATE fight: a flag for another zone turns BossMod off and waits for the teleport, though you're still in combat and can't teleport. Not decided what it should do.
 - **Known spawn points** (parked): precomputed routes, better fly-or-teleport choices, recognising flags without a mark. Data: HuntHelper's `SpawnPointData.json` (MIT).

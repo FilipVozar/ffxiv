@@ -233,7 +233,8 @@ def test_no_ground_beside_the_flag_is_the_exact_spot():
         local pf = IPC.vnavmesh.PointOnFloor
         IPC.vnavmesh.PointOnFloor = function(p, a, e)
             local off = math.max(math.abs(p.X - 300), math.abs(p.Z))
-            if off > 1 and off < 20 then return nil end return pf(p, a, e) end""").ok(*DONE, never=["landing spot"])
+            if off > 1 and off < 20 then return nil end return pf(p, a, e) end
+        IPC.vnavmesh.NearestPoint = function(p, e) return IPC.vnavmesh.PointOnFloor(p, false, e) end""").ok(*DONE, never=["landing spot"])
 
 
 def test_mark_under_a_deck_is_approached_on_its_own_level():

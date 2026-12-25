@@ -53,10 +53,10 @@ function addMob(slot, name, id, z, x, hp)
                 CurrentHp = hp, IsTargetable = true, IsHostile = true, HuntRank = 2 }
     o.SetAsTarget = function(self) curTarget = self end
     mobs[slot] = setmetatable(o, { __index = function(t, k)
-        if k == "DistanceTo" then return math.abs(t.Position.X - px) end end })
+        if k == "DistanceTo" then return math.sqrt((t.Position.X - px)^2 + (t.Position.Z - pz)^2) end end })
 end
 Entity = setmetatable({}, { __index = function(_, k)
-    if k == "Player" then if playerGone then return nil end return { Position = V(px, py, pz) } end
+    if k == "Player" then if playerGone then return nil end return { Name = playerName, Position = V(px, py, pz) } end
     if k == "Target" then return curTarget end
     if type(k) == "number" then
         local m = mobs[k]
@@ -81,10 +81,11 @@ IPC = { vnavmesh = {
     IsRunning = function() return moving end,
     Stop = function() moving = false end,
     PointOnFloor = function(p) return V(p.X, 60, p.Z) end,
+    NearestPoint = function(p, _, ey) return math.abs(p.Y - 60) <= ey and V(p.X, 60, p.Z) or nil end,
     MoveTo = function(list) wps = {} for _, v in ipairs(list.items) do wps[#wps + 1] = v end moving = true end,
     PathfindAndMoveTo = function(v, fly)
         if (refuseUntil or -1) > clock then return false end
-        wps = { V(v.X, 60, v.Z) }; moving = true
+        wps = { V(v.X, v.Y or 60, v.Z) }; moving = true
         return true
     end,
     Pathfind = function(f, t) return { IsCompleted = true, Result = { Count = 1, items = { t } } } end,
@@ -145,6 +146,74 @@ function useQueue(costFn, routeFn)
     end
 end
 
+-- We stand on real ground: levelAt(x, z) = its height, or nil for a hole or inside a rock.
+-- On foot, ledges over 1 y and rocks stop us. vnav never gives up on a point that can't be
+-- reached (inside the ground, or up a ledge on foot): it stays "running", as in the game.
+function useGround(levelAt)
+    local lastY, ground = -1000, 60                                      -- ground: last real height below us
+    local function onFoot() return not Svc.Condition[4] end
+    unreachable = function(w)
+        local g = levelAt(w.X, w.Z)
+        return g == nil or w.Y < g - 0.5 or (onFoot() and math.abs(g - (levelAt(px, pz) or py)) > 1)
+    end
+    local walls = wallBlock
+    wallBlock = function(x, z)
+        if walls and walls(x, z) then return true end
+        if not onFoot() then return false end
+        local a, b = levelAt(px, pz), levelAt(x, z)
+        return b == nil or (a ~= nil and b - a > 1)
+    end
+    local oldTick = tick
+    tick = function()
+        local going, to = moving, wps[#wps]
+        oldTick()
+        if going then                                                    -- hover only where the route really ended
+            local there = not moving and to and math.abs(px - to.X) + math.abs(pz - to.Z) < 0.1
+            lastY = there and to.Y or -1000
+        end
+        ground = levelAt(px, pz) or ground
+        local g = ground
+        if moving and not onFoot() then py = g + 30                      -- in flight
+        else py = (not onFoot() and lastY - g > 0.5 and lastY - g < 30) and lastY or g end    -- can end up hovering
+    end
+end
+
+-- Uneven ground with an idealised mesh: nothing within 0.5 y of a hole or a step. The lookups
+-- search a box around the point. (tests/realmesh.py does this with a real navmesh.)
+function useTerrain(levelAt)
+    useGround(levelAt)
+    local function mesh(x, z)
+        local h = levelAt(x, z)
+        if not h then return nil end
+        for _, d in ipairs({ { 0.5, 0 }, { -0.5, 0 }, { 0, 0.5 }, { 0, -0.5 } }) do
+            local n = levelAt(x + d[1], z + d[2])
+            if not n or math.abs(n - h) > 0.9 then return nil end        -- 0.5 y at up to 55 degrees, plus a step
+        end
+        return h
+    end
+    onMesh = mesh
+    IPC.vnavmesh.PointOnFloor = function(p, _, e)
+        local best = nil
+        for ix = -2, 2 do for iz = -2, 2 do
+            local h = mesh(p.X + ix * e / 2, p.Z + iz * e / 2)
+            if h and h <= p.Y and (not best or h > best) then best = h end
+        end end
+        return best and V(p.X, best, p.Z) or nil
+    end
+    IPC.vnavmesh.NearestPoint = function(p, e, ey)
+        local best, bestD = nil, math.huge
+        for ix = -4, 4 do for iz = -4, 4 do
+            local x, z = p.X + ix * e / 4, p.Z + iz * e / 4
+            local h = mesh(x, z)
+            if h and math.abs(h - p.Y) <= ey then
+                local d = (x - p.X)^2 + (z - p.Z)^2 + math.max(0, math.abs(h - p.Y) - (ix == 0 and iz == 0 and 0.5 or 0))^2
+                if d < bestD then best, bestD = V(x, h, z), d end
+            end
+        end end
+        return best
+    end
+end
+
 -- One aetheryte ("Camp") in zone 100 at x = ax. Teleporting there takes 4 s.
 function useAetheryte(ax)
     tpCount = 0
@@ -193,11 +262,14 @@ function tick()
         local w = wps[1]
         local dx, dz = w.X - px, w.Z - pz
         local l = math.sqrt(dx * dx + dz * dz)
-        if l < 3 then
-            table.remove(wps, 1)
-            if not wps[1] then moving = false end
+        if l <= 2 then
+            if not (unreachable and not wps[2] and unreachable(w)) then
+                if not (wallBlock and wallBlock(w.X, w.Z)) then px, pz = w.X, w.Z end
+                table.remove(wps, 1)
+                if not wps[1] then moving = false end
+            end
         else
-            local s = math.min(2, l)
+            local s = math.min((footSpeed and not Svc.Condition[4]) and footSpeed * 0.05 or 2, l)
             local nx, nz = px + dx / l * s, pz + dz / l * s
             if not (wallBlock and wallBlock(nx, nz)) then px, pz = nx, nz end
         end

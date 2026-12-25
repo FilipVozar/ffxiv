@@ -1,7 +1,7 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.13.0
+version: 1.14.0
 description: >-
   Hunt-train flag mover for A-rank trains (and, with no flag, follows your focus target, e.g. for FATEs). Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
@@ -354,7 +354,7 @@ local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local ROUTE_CAP     = 300    -- route estimate: ignore surfaces more than this above the higher end
 local PROFILE_CAP   = 600    -- straight-line flights: same, more generous (mountain ranges)
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.13.0"
+local VERSION       = "1.14.0"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"
@@ -722,11 +722,13 @@ end
 -- can actually reach. vnav's map can contain unreachable surfaces far overhead (arches,
 -- overhangs, stray geometry; it differs per PC since vnav builds it locally), and a plain
 -- "highest floor" lookup would send us up to them.
+-- Second result: how far from (x, z) that ground is (can be yalms, vnav looks around roughly).
 local function groundY(x, z, top, extent)
     top, extent = top or 1024, extent or 5
     local g = IPC.vnavmesh.PointOnFloor(Vector3(x, top, z), false, extent)
     if not g then g = IPC.vnavmesh.PointOnFloor(Vector3(x, top, z), true, extent) end
-    return g and g.Y or nil
+    if not g then return nil end
+    return g.Y, dist(g.X, g.Z, x, z)
 end
 
 -- Is vnav's navmesh really this zone's, fully loaded? Nav.IsReady only says *a* mesh is
@@ -747,8 +749,19 @@ local function navmeshMatchesHere()
     return g ~= nil and math.abs(g.Y - q.Y) < 4
 end
 
--- landing height at the flag (also used as the vnav destination)
-local function floorY(x, z) return groundY(x, z, 1024, 5) end
+-- The highest ground at (x, z), e.g. where a flag is. On a slope or beside a cliff, groundY's
+-- answer can be far too high (ground yalms away), so look for the ground right here below it:
+-- as deep as a walkable slope could go over that distance, or a small cliff. No deeper: that
+-- could be a cave.
+local function floorY(x, z)
+    local y, away = groundY(x, z, 1024, 5)
+    if not y then return nil end
+    for down = 0, math.max(10, 1.5 * away + 2), 2 do
+        local n = IPC.vnavmesh.NearestPoint(Vector3(x, y - down, z), 1, 1.2)
+        if n and dist(n.X, n.Z, x, z) <= 0.5 then return n.Y end
+    end
+    return y
+end
 
 -- Each character's own landing spot, so a party doesn't stack on one point. Two numbers
 -- from the character's name (different per character, the same every run) give its
@@ -768,25 +781,99 @@ local function spreadSeed()
     return spreadU1, spreadU2
 end
 
+-- Can one walk there in a straight line? That's how BossMod gets to the mark, and what keeps
+-- it in sight. vnav's mesh only has ground a character can walk on, and it stops 0.5y short of
+-- every wall, rock and ledge, on both sides. So along a line that crosses one, about a yalm
+-- of ground is missing: looking every half yalm, a quarter yalm around, finds that.
+local WALK_STEP = 0.5
+local MAX_STEP  = 1.2     -- height difference per step: steeper than any walkable slope (55 degrees)
+local NEAR_END  = 1.5     -- ground may be missing this close to the mark: it can stand right on an edge
+
+-- The mesh within a quarter yalm of (x, z) and MAX_STEP of height y: its height, or nil.
+-- Not groundY / PointOnFloor: that looks at every polygon whose bounding box is near, and can
+-- return a point yalms away.
+local function groundNear(x, y, z)
+    local g = IPC.vnavmesh.NearestPoint(Vector3(x, y, z), WALK_STEP, MAX_STEP)
+    if g and dist(g.X, g.Z, x, z) <= WALK_STEP / 2 and math.abs(g.Y - y) <= MAX_STEP then return g.Y end
+    return nil
+end
+
+-- The ground under a mark or a player whose own height is `y` (not a ledge or deck near them).
+-- nil if there's none within 2.5 yalms.
+local function groundUnder(x, y, z)
+    local at = Vector3(x, y, z)
+    local n = IPC.vnavmesh.NearestPoint(at, 0.5, 3) or IPC.vnavmesh.NearestPoint(at, 2.5, 3)
+    if n and dist(n.X, n.Z, x, z) <= 2.5 and math.abs(n.Y - y) <= 3 then return n.Y end
+    local g, away = groundY(x, z, y + 2, 1)
+    return g and away <= 2.5 and g or nil
+end
+
+-- Walk from (x, y, z) in direction (dx, dz), at most `len` yalms. Returns how far that goes,
+-- the ground's height there, and its height at `at` yalms (if we got that far).
+local function walkLine(x, y, z, dx, dz, len, at)
+    local reached, h, hAt = 0, y, nil
+    local offMesh = not groundNear(x, y, z)            -- it stands right on an edge
+    for i = 1, math.ceil(len / WALK_STEP) do
+        local s = math.min(i * WALK_STEP, len)
+        local g = groundNear(x + dx * s, h, z + dz * s)
+        if g then
+            reached, h = s, g
+            if at and s <= at then hAt = g end
+        elseif reached > 0 or not offMesh or s > NEAR_END then break end
+    end
+    return reached, h, hAt
+end
+
+-- Can we walk straight from `p` to the mark at `m` (both { x, y, z })? True if there's no
+-- telling. planned: p is a spot to land on, so there must be ground at p itself; we may
+-- already be standing closer to an edge than the mesh goes.
+local function walkable(m, p, planned)
+    local d = dist(m.x, m.z, p.x, p.z)
+    local my = groundUnder(m.x, m.y, m.z)
+    if not my then return true end
+    if d <= NEAR_END then return p.y == nil or math.abs(p.y - my) <= 2 end
+    local reached, h = walkLine(m.x, my, m.z, (p.x - m.x) / d, (p.z - m.z) / d, d)
+    return reached >= d - (planned and WALK_STEP / 2 or NEAR_END) and (p.y == nil or math.abs(p.y - h) <= 2)
+end
+
 -- A spot near (cx, cz) on the side we come from (fx, fz): this character's angle (up to
--- 60 degrees either side) and distance (60-100% of maxR), on ground at about the height
--- of the centre. If there's no such ground, half as far; then the centre itself.
--- refY: the centre's own height (a mark or a player): the floor is looked up from there,
--- not from the top (which would find e.g. a bridge deck above them).
+-- 60 degrees either side) and distance (60-100% of maxR). It has to be a straight walk from
+-- there to the centre; if it isn't, the nearest angle where it is (possibly behind the
+-- centre), then a shorter distance, then the centre itself.
+-- refY: the centre's own height, if known (a mark or a player). A flag has none: then the
+-- highest floor there counts, and if nothing is walkable, any ground at about that height.
 local function landingSpot(cx, cz, fx, fz, maxR, refY)
-    local cy = refY and groundY(cx, cz, refY + 5, 5) or floorY(cx, cz)
+    local cy = refY and (groundUnder(cx, refY, cz) or refY) or floorY(cx, cz)
     maxR = maxR or SPREAD
     if maxR <= 0 or not cy then return cx, refY or cy, cz end
     local u1, u2 = spreadSeed()
     local base = (fx == cx and fz == cz) and 0 or math.atan(fz - cz, fx - cx)
-    local ang = base + (u1 * 2 - 1) * math.rad(60)
-    for _, f in ipairs({ 1, 0.5 }) do
-        local r = maxR * (0.6 + 0.4 * u2) * f
-        local x, z = cx + math.cos(ang) * r, cz + math.sin(ang) * r
-        local y = groundY(x, z, cy + 8, 2)
-        if y and math.abs(y - cy) < 6 then return x, y, z end
+    local own, r = base + (u1 * 2 - 1) * math.rad(60), maxR * (0.6 + 0.4 * u2)
+    local best = nil
+    for i = 0, 11 do                                      -- own angle, then 30, -30, 60, -60, ... 180
+        local ang = own + math.rad(30) * math.ceil(i / 2) * (i % 2 == 1 and 1 or -1)
+        local dx, dz = math.cos(ang), math.sin(ang)
+        -- a yalm of ground to spare behind the spot and on both sides: never right on an edge
+        local len, _, y = walkLine(cx, cy, cz, dx, dz, r + 1, r)
+        local at = math.min(r, len - 1)
+        if at >= math.min(r, 2) and (not best or at > best.at) then
+            if at < r then _, y = walkLine(cx, cy, cz, dx, dz, at) end
+            local x, z = cx + dx * at, cz + dz * at
+            if walkLine(x, y, z, -dz, dx, 1) >= 1 and walkLine(x, y, z, dz, -dx, 1) >= 1 then
+                best = { at = at, x = x, y = y, z = z }
+                if at >= r then break end
+            end
+        end
     end
-    return cx, cy, cz
+    if best then return best.x, best.y, best.z end
+    if not refY then
+        for _, f in ipairs({ 1, 0.5 }) do
+            local x, z = cx + math.cos(own) * r * f, cz + math.sin(own) * r * f
+            local y = groundY(x, z, cy + 8, 2)
+            if y and math.abs(y - cy) < 6 then return x, y, z end
+        end
+    end
+    return cx, refY or cy, cz
 end
 
 -- this leg's landing spot, seen from where we set off
@@ -1005,7 +1092,36 @@ end
 -- After the final movement command: keep working on the target until it sticks,
 -- learn flying speed on arrival, then keep trying TARGET_WAIT more seconds if needed.
 local ARRIVE_TOL = 20
-local LEVEL_GAP  = 8      -- the mark is on another level if its height is off by more than this
+local STALL      = 3      -- seconds without getting anywhere
+
+local function mount()
+    if Svc.Condition[Mounted] then return true end
+    for i = 0, 29 do
+        if Svc.Condition[Mounted] then return true end
+        if (i == 0 or i == 12) and not Svc.Condition[Casting] then  -- retry once if the first press was eaten
+            if MOUNT == "Mount Roulette" then yield('/gaction "Mount Roulette"')
+            else yield('/mount "' .. MOUNT .. '"') end
+        end
+        yield(POLL)
+    end
+    return Svc.Condition[Mounted]
+end
+
+-- Can we get airborne here? Mounts first if needed (takes a few seconds).
+local function readyToFly()
+    if Svc.Condition[InCombat] or not Player.CanFly then return Svc.Condition[Mounted] and Player.CanFly end
+    return mount()
+end
+
+-- Start moving to a spot beside the mark at `m`, seen from `q`. Returns the spot, or nil if
+-- vnav didn't take it.
+local function steerTo(m, q)
+    local x, y, z = landingSpot(m.x, m.z, q.X, q.Z, nil, m.y)
+    local fly = Svc.Condition[Mounted] and Player.CanFly
+    local ok, started = pcall(function() return IPC.vnavmesh.PathfindAndMoveTo(Vector3(x, y or m.y, z), fly) end)
+    return ok and started ~= false and { x = x, y = y or m.y, z = z } or nil
+end
+
 local function finish(flightStart, d0, here)
     local arrivedAt = here and now() or nil              -- here: already where we need to be
     local l = leg.land
@@ -1013,6 +1129,10 @@ local function finish(flightStart, d0, here)
                  or { x = target.x, y = floorY(target.x, target.z), z = target.z }
     local destC = { x = target.x, y = dest.y, z = target.z }   -- what dest is beside (flag, later the mark)
     local lastSteer, repaths = -1e9, 0
+    local markAt, checkedAt = nil, nil                   -- the mark's last position; where it was when we checked dest
+    local landFixes = 0
+    local still, stillAt = nil, now()                    -- where we last moved, and when
+    local stalled = false                                -- vnav couldn't get us any closer
     local lastSeen, inRangeSince = -1e9, nil             -- for "mark already gone" with a flag waiting
     yield(POLL)
     for i = 0, 3000 do                                   -- up to ~5 min
@@ -1023,7 +1143,11 @@ local function finish(flightStart, d0, here)
         local mark, fromFlag = nil, nil
         if i % 2 == 0 then
             local okM, m, ff = pcall(findMark)
-            if okM and m then mark, fromFlag, lastSeen = m, ff, now() end
+            if okM and m then
+                mark, fromFlag, lastSeen = m, ff, now()
+                local mp = m.Position
+                markAt = { x = mp.X, y = mp.Y, z = mp.Z }
+            end
             targetStep(arrivedAt ~= nil, mark, fromFlag)
 
             -- A next flag is waiting and we're at the current flag, but its mark isn't
@@ -1040,30 +1164,56 @@ local function finish(flightStart, d0, here)
             end
         end
 
-        -- Steer to the mark: once it has loaded in, its exact position beats the
-        -- conductor's flag. Re-path when it's SteerDistance or more from where we're
-        -- heading (flag was off, or the mob wandered / got pulled), or on another level: a
-        -- flag has no height, so under a bridge or overhang we'd land on top of it. The
-        -- current path keeps running while vnav plans the new one.
+        -- Steer to the mark: once it has loaded in, its exact position beats the conductor's
+        -- flag. Re-path when it's SteerDistance or more from where we're heading (flag was
+        -- off, or the mob wandered / got pulled), or when we couldn't walk to it from there:
+        -- a flag has no height, so near a cliff or under a bridge we'd land on the wrong
+        -- level. The current path keeps running while vnav plans the new one.
         if STEER and mark and not arrivedAt and now() - lastSteer > 1
            and not IPC.vnavmesh.PathfindInProgress() then
-            local m = mark.Position
-            local off, level = dist(m.X, m.Z, destC.x, destC.z), destC.y and m.Y - destC.y or 0
-            if (off >= STEER_DIST or math.abs(level) > LEVEL_GAP)
-               and (dist(q.X, q.Z, m.X, m.Z) > 8 or math.abs(q.Y - m.Y) > LEVEL_GAP) then
-                local fly = Svc.Condition[Mounted] and Player.CanFly
-                local sx, sy, sz = landingSpot(m.X, m.Z, q.X, q.Z, nil, m.Y)
-                local okP, started = pcall(function() return IPC.vnavmesh.PathfindAndMoveTo(Vector3(sx, sy or m.Y, sz), fly) end)
+            local m = markAt
+            local off = dist(m.x, m.z, destC.x, destC.z)
+            local why = nil
+            if off >= STEER_DIST and dist(q.X, q.Z, m.x, m.z) > 8 then
+                why = string.format("mark is %.0fy from %s", off,
+                    (destC.x == target.x and destC.z == target.z) and "the flag" or "its last position")
+            elseif not checkedAt or d3(m, checkedAt) >= 3 then
+                if walkable(m, dest, true) then checkedAt = m
+                else why = "can't walk to the mark from the landing spot (cliff, wall?)" end
+            end
+            if why then
+                local spot = steerTo(m, q)
                 lastSteer = now()
-                if okP and started ~= false then
-                    log(string.format("mark is %.0fy from %s%s, heading to it", off,
-                        (destC.x == target.x and destC.z == target.z) and "the flag" or "its last position",
-                        math.abs(level) > LEVEL_GAP and string.format(" and %.0fy %s", math.abs(level), level > 0 and "higher" or "lower") or ""))
-                    dest, destC = { x = sx, y = sy or m.Y, z = sz }, { x = m.X, y = m.Y, z = m.Z }
+                if spot then
+                    log(why .. ", heading to it")
+                    dest, destC, checkedAt = spot, m, m
                 end
             end
         end
 
+        -- vnav never gives up on a point it can't reach (a ledge above us on foot, a spot
+        -- inside a rock). Close to the mark or the spot and standing still for STALL seconds:
+        -- this is as far as it goes, carry on from here.
+        if not still or dist(q.X, q.Z, still.X, still.Z) > 1 or math.abs(q.Y - still.Y) > 1
+           or IPC.vnavmesh.PathfindInProgress() then
+            still, stillAt = q, now()
+        elseif not arrivedAt and now() - stillAt > STALL and IPC.vnavmesh.IsRunning()
+               and (dist(q.X, q.Z, dest.x, dest.z) <= ARRIVE_TOL
+                    or markAt and now() - lastSeen < 1 and dist(q.X, q.Z, markAt.x, markAt.z) <= 40) then
+            log("not getting any closer, stopping here")
+            IPC.vnavmesh.Stop()
+            repaths, still, stalled = 2, nil, true
+        elseif not arrivedAt and now() - stillAt > STALL and IPC.vnavmesh.IsRunning() and not Svc.Condition[Mounted] then
+            -- stuck on foot further away: once we're out of combat, fly from here or give up
+            if not Svc.Condition[InCombat] then
+                local air = readyToFly()
+                if superseded() or legInterrupted() then return end
+                log("can't get there on foot, " .. (air and "flying from here" or "stopping here"))
+                IPC.vnavmesh.Stop()
+                if air then moveTo(dest.x, dest.y or q.Y, dest.z, true) else repaths, stalled = 2, true end
+            end
+            still = nil
+        end
         if not arrivedAt and not IPC.vnavmesh.IsRunning() and not IPC.vnavmesh.PathfindInProgress() then
             local off = dist(q.X, q.Z, dest.x, dest.z)
             if off > ARRIVE_TOL and repaths < 2 then
@@ -1071,10 +1221,27 @@ local function finish(flightStart, d0, here)
                 repaths = repaths + 1
                 log(string.format("vnav stopped %.0fy short, re-pathing (%d/2)", off, repaths))
                 moveTo(dest.x, dest.y or q.Y, dest.z, Svc.Condition[Mounted] and Player.CanFly)
+            elseif STEER and markAt and now() - lastSeen < 1 and landFixes < 2 and dist(q.X, q.Z, markAt.x, markAt.z) <= 40
+                   and not walkable(markAt, { x = q.X, y = q.Y, z = q.Z }) and not (off <= 2 and checkedAt and d3(markAt, checkedAt) < 3) then
+                -- we're down, but not where we can get to the mark (slid off a ledge, route
+                -- ended early, mark moved): go to a spot beside it, by air if we can. If vnav
+                -- got stuck, trying the same again won't help; only flying after walking might.
+                local wasMounted = Svc.Condition[Mounted]
+                local air = not (stalled and wasMounted) and readyToFly()
+                still = nil                                             -- mounting took a while
+                if superseded() or legInterrupted() then return end
+                if stalled and not air then
+                    landFixes = 2                                       -- as good as it gets
+                else
+                    landFixes = landFixes + 1
+                    log(string.format("landed where I can't walk to the mark, moving next to it (%d/2)", landFixes))
+                    local spot = steerTo(markAt, myPos())
+                    if spot then dest, destC, checkedAt = spot, markAt, markAt end
+                end
             else
                 arrivedAt = now()
                 local secs = flightStart and (arrivedAt - flightStart) or 0
-                if LEARN and flightStart and off < 15 and secs > 3 and repaths == 0 then
+                if LEARN and flightStart and off < 15 and secs > 3 and repaths == 0 and landFixes == 0 then
                     local s = d0 / secs
                     FLY_SPEED, flyN = blend(FLY_SPEED, flyN, s), flyN + 1
                     saveLearned()
@@ -1312,14 +1479,20 @@ local function closeFlag(p, d, fresh)
     end
     local okD, md = pcall(function() return mark.DistanceTo end)
     md = okD and md or math.huge
-    if md <= 30 and not Svc.Condition[Flying] then
+    local mp, q = mark.Position, myPos()
+    local canWalk = walkable({ x = mp.X, y = mp.Y, z = mp.Z }, { x = q.X, y = q.Y, z = q.Z })
+    if md <= 30 and not Svc.Condition[Flying] and canWalk then
         log(string.format("flag is %.0fy away and the mark is here (%.0fy): engaging without moving", d, md))
         finish(nil, 0, true)
     else
-        local m = mark.Position
-        local x, y, z = landingSpot(m.X, m.Z, p.X, p.Z, nil, m.Y)
+        log(string.format("flag is %.0fy away, the mark is %.0fy away%s: going next to it", d, md,
+            canWalk and "" or ", not a straight walk from here"))
+        if not canWalk then
+            readyToFly()
+            if superseded() or legInterrupted() then return true end
+        end
+        local x, y, z = landingSpot(mp.X, mp.Z, p.X, p.Z, nil, mp.Y)
         leg.land = { x = x, y = y, z = z }
-        log(string.format("flag is %.0fy away, the mark is %.0fy away: going next to it", d, md))
         goTarget(Svc.Condition[Mounted] and Player.CanFly)
         finish(nil, 0)
     end
@@ -1812,18 +1985,6 @@ local function handle()
     end
 
     -- ----------------------- 5. mount -----------------------
-    local function mount()
-        if Svc.Condition[Mounted] then return true end
-        for i = 0, 29 do
-            if Svc.Condition[Mounted] then return true end
-            if (i == 0 or i == 12) and not Svc.Condition[Casting] then  -- retry once if the first press was eaten
-                if MOUNT == "Mount Roulette" then yield('/gaction "Mount Roulette"')
-                else yield('/mount "' .. MOUNT .. '"') end
-            end
-            yield(POLL)
-        end
-        return Svc.Condition[Mounted]
-    end
     local mounted = mount()
 
     -- ----------------------- 6. go -----------------------
@@ -1952,6 +2113,7 @@ local function followLeader(allowSaved)
     local holding = false                -- we're with the leader and stopped
     local lastTpCheck, lastTp = -1e9, -1e9
     local landSince = nil
+    local reachAt, reach = -1e9, true    -- can we walk straight to them? (checked twice a second)
     local function say(key, msg) if lastNote ~= key then lastNote = key; log(msg) end end
 
     -- vnav plans from where we are when asked and then follows the path from its first
@@ -2029,9 +2191,14 @@ local function followLeader(allowSaved)
         local flying = Svc.Condition[Flying]
         -- Still in the air near a leader who's on the ground: finish the flight first (it ends
         -- on the ground beside them). Stopping or fighting now would leave us hovering.
+        -- The same on foot, before a fight, while we can't walk straight to them (cliff, wall).
         local landing = flying and d < ENGAGE_RANGE * 1.5 and onGround(L)
+        if not landing and not flying and not Svc.Condition[InCombat] and not fighting and not holding and d3 <= FOLLOW_DIST * 2 then
+            if t - reachAt >= 0.5 then reachAt, reach = t, walkable(L, { x = q.X, y = q.Y, z = q.Z }) end
+            landing = not reach and onGround(L)
+        end
         landSince = landing and (landSince or t) or nil
-        if landing and t - landSince > LAND_SECONDS then landing = false end    -- can't: settle for the air
+        if landing and t - landSince > LAND_SECONDS then landing = false end    -- can't: settle for where we are
         if not landing and (Svc.Condition[InCombat]
            or (leaderFighting and ((d < ENGAGE_RANGE and not flying) or d3 <= FOLLOW_DIST * 2))) then
             calmSince = nil
