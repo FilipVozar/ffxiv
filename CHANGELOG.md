@@ -2,6 +2,13 @@
 
 ## HuntFlag
 
+### 1.15.0
+- **Works with vnavmesh or MappingTheRealm (MTR).** MTR is a successor to vnavmesh that answers vnavmesh's calls while vnavmesh is disabled. SND refused to start the macro then, because vnavmesh was listed as a required plugin. Now the macro checks for itself that one of the two is there, and says so if not. With vnavmesh hardly anything changes. The first line of the log says which one is used.
+  - **First visit to a zone:** MTR builds a ground map first. The macro waits for it (up to 2 minutes), because until then it can't tell how high the flag is or where to land.
+  - **Finding ground on slopes:** MTR's lookup returns the closest point in 3D, which on a slope is off to the side. The macro took that for missing ground and changed course for nothing. It now combines two lookups that are right on both plugins.
+  - **When stuck,** MTR plans again by itself every 1.5 seconds. That no longer restarts the macro's own 3-second check.
+- **Copes with a navigation plugin that fails for a moment,** e.g. because it's still loading or being updated during a run, or MTR refuses a move while it reloads. The macro logs it once and tries again. Before, the run could end with an error. In the worst case the game could crash: SND's Lua can't take dozens of failing calls in a row, and choosing a landing spot makes up to 200.
+
 ### 1.14.0
 - **No more landing under (or on top of) a cliff.** The landing spot only had to be within 6 y of the mark's height, so with a mark on the edge of a small cliff you could land just below it, out of sight and out of reach. Now it has to be a straight walk from the spot to the mark, over ground that's on vnavmesh's mesh. That covers cliffs, ledges, walls and rocks.
   - If your own spot doesn't qualify, the macro tries other directions around the mark (also behind it), then closer to it, then the mark's own position. It keeps a yalm away from edges.

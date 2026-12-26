@@ -8,9 +8,12 @@ against the terrain itself whether one can walk straight from where we ended up 
 
     python3 tests/realmesh.py                    working copy, 60 terrains of each kind
     python3 tests/realmesh.py b4c1987 -n 100     an older version against it
+    python3 tests/realmesh.py --mtr              the same with MappingTheRealm's own mesh code
     python3 tests/realmesh.py --show rock 7      print one run
 
-The first use downloads Recast and compiles it (needs git and g++, about a minute).
+The first use downloads Recast and compiles it (needs git and g++, about a minute). --mtr does
+that with MappingTheRealm.Core (needs git, clang and the .NET 10 SDK with its AOT package: on
+Ubuntu `apt install dotnet-sdk-10.0`).
 It's still generated terrain and not the game: a real landing can go differently.
 """
 import argparse
@@ -32,27 +35,55 @@ import simlib
 HERE = simlib.TESTS / "realmesh"
 BUILD = HERE / "build"
 RECAST = ("https://github.com/recastnavigation/recastnavigation", "9f4ce64458dfae86e1239c525ddc219c4e9e06f1")
+MTR = ("https://github.com/PunishXIV/MappingTheRealm", "75b762c73defbfc391b112ea17796fa8a23677706e26efe7846f32954a95a9f0")   # 2.0.0.2
 F, P = ctypes.c_float, ctypes.c_void_p
 
 
-def library(build=True):
+def run_quiet(*cmd):
+    subprocess.run([str(c) for c in cmd], check=True, capture_output=True)
+
+
+def fetch(name, url, commit):
+    repo = BUILD / f"{name}-{commit[:8]}"
+    if not repo.exists():
+        tmp = BUILD / f"{name}.{os.getpid()}"
+        tmp.mkdir(parents=True)
+        init = ["init", "-q", f"--object-format={'sha256' if len(commit) == 64 else 'sha1'}"]
+        for cmd in (init, ["fetch", "-q", "--depth", "1", url, commit], ["checkout", "-q", "FETCH_HEAD"]):
+            run_quiet("git", "-C", tmp, *cmd)
+        tmp.replace(repo)
+    return repo
+
+
+def build_recast(src, lib):
+    repo = fetch("recast", *RECAST)
+    dirs = [repo / "Recast", repo / "Detour"]
+    tmp = lib.with_suffix(f".{os.getpid()}")
+    run_quiet("g++", "-O2", "-shared", "-fPIC", "-o", tmp, src, *(f"-I{d / 'Include'}" for d in dirs),
+              *(f for d in dirs for f in sorted((d / "Source").glob("*.cpp"))))
+    tmp.replace(lib)
+
+
+def build_mtr(src, lib):
+    repo = fetch("mtr", *MTR)
+    out = BUILD / f"mtr-out.{os.getpid()}"
+    rid = subprocess.run(["dotnet", "--info"], check=True, capture_output=True, text=True).stdout.split("RID:")[1].split()[0]
+    run_quiet("dotnet", "publish", src.parent, "-c", "Release", "-r", rid, f"-p:Core={repo / 'MappingTheRealm.Core'}", f"-p:Work={BUILD / 'mtr-obj'}/", "-o", out)
+    (out / "mtrmesh.so").replace(lib)
+    shutil.rmtree(out)
+
+
+def library(build=True, mtr=False):
     """The compiled mesh builder, or None if it can't be built (or isn't yet, with build=False)."""
-    lib, src = BUILD / "libnavmesh.so", HERE / "navmesh.cpp"
+    lib, src, tools, make = ((BUILD / "libmtrmesh.so", HERE / "mtr" / "Exports.cs", ("git", "clang", "dotnet"), build_mtr) if mtr else
+                             (BUILD / "libnavmesh.so", HERE / "navmesh.cpp", ("git", "g++"), build_recast))
     if not lib.exists() or lib.stat().st_mtime < src.stat().st_mtime:
-        if not (build and shutil.which("git") and shutil.which("g++")):
+        if not (build and all(shutil.which(t) for t in tools)):
             return None
-        repo = BUILD / "recast"
         try:
-            if not (repo / "Recast").exists():
-                repo.mkdir(parents=True, exist_ok=True)
-                for cmd in (["init", "-q"], ["fetch", "-q", "--depth", "1", *RECAST], ["checkout", "-q", "FETCH_HEAD"]):
-                    subprocess.run(["git", "-C", str(repo), *cmd], check=True, capture_output=True)
-            dirs = [repo / "Recast", repo / "Detour"]
-            tmp = lib.with_suffix(f".{os.getpid()}")
-            subprocess.run(["g++", "-O2", "-shared", "-fPIC", "-o", str(tmp), str(src), *(f"-I{d / 'Include'}" for d in dirs),
-                            *(str(f) for d in dirs for f in sorted((d / "Source").glob("*.cpp")))], check=True, capture_output=True)
-            tmp.replace(lib)
-        except subprocess.CalledProcessError:
+            make(src, lib)
+        except subprocess.CalledProcessError as e:
+            print((e.stdout or b"").decode()[-2000:], (e.stderr or b"").decode()[-2000:], file=sys.stderr)
             return None
     so = ctypes.CDLL(str(lib))
     so.nav_build.restype = P
@@ -144,7 +175,7 @@ def straight_walk(height, a, b):
     return bool(np.all(np.abs(np.diff(y)) <= max(.5, 1.7 * d / n) + 1e-6))
 
 
-def fly_in(so, kind, seed, macro=None, start=250):
+def fly_in(so, kind, seed, macro=None, start=250, nav_plugin=None):
     """One run of the whole macro (default: the one pytest tests). Returns the simlib result, and
     whether we can walk to the mark from where it left us."""
     height, a = terrain(kind, seed)
@@ -171,15 +202,15 @@ def fly_in(so, kind, seed, macro=None, start=250):
             addMob(1, "Mark1", 11, 100, {MX}, 100); mobs[1].Position = Vector3({MX}, {level(MX, MZ)}, {MZ})
             at(60, function() mobs[1].CurrentHp = 0 end)""")
     try:
-        run = simlib.play(world=world, until=400, macro=macro)
+        run = simlib.play(world=world, until=400, macro=macro, nav=nav_plugin)
         return run, straight_walk(height, (MX, MZ), (run.g.px, run.g.pz))
     finally:
         nav.close()
 
 
 def job(args):
-    ref, kind, seed, macro = args
-    run, ok = fly_in(library(), kind, seed, macro)
+    ref, kind, seed, macro, mtr = args
+    run, ok = fly_in(library(mtr=mtr), kind, seed, macro)
     fought = "BossMod on" in run.text
     return ref, kind, seed, ok, fought and run.time_of("BossMod on") < 30, run.g.routes, "ERROR" in run.text
 
@@ -188,18 +219,21 @@ def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("others", nargs="*", help="versions to compare with: files or git revisions")
     a.add_argument("-n", type=int, default=60, help="terrains of each kind")
+    a.add_argument("--mtr", action="store_true", help="MappingTheRealm's mesh instead of vnavmesh's")
     a.add_argument("--show", nargs=2, metavar=("KIND", "SEED"))
     a = a.parse_args()
-    if not library():
-        sys.exit("needs git and g++ to download and compile Recast")
+    if a.mtr:
+        os.environ["HUNTFLAG_NAV"] = "mtr"
+    if not library(mtr=a.mtr):
+        sys.exit("couldn't build the mesh library, see the top of this file for what it needs")
     if a.show:
-        run, ok = fly_in(library(), a.show[0], int(a.show[1]), simlib.load_macro(a.others[0] if a.others else None))
+        run, ok = fly_in(library(mtr=a.mtr), a.show[0], int(a.show[1]), simlib.load_macro(a.others[0] if a.others else None))
         print(run.text, f"\nended at ({run.g.px:.1f}, {run.g.py:.1f}, {run.g.pz:.1f}), mark at ({MX}, {MZ}); straight walk to it: {ok}")
         return
     versions = {**{o: simlib.load_macro(o) for o in a.others}, "working copy": simlib.load_macro()}
     out = collections.defaultdict(list)
     with mp.Pool() as pool:
-        for ref, kind, *rest in pool.imap_unordered(job, [(r, k, s, m) for r, m in versions.items() for k in CLIFFS + ORDINARY for s in range(a.n)], chunksize=5):
+        for ref, kind, *rest in pool.imap_unordered(job, [(r, k, s, m, a.mtr) for r, m in versions.items() for k in CLIFFS + ORDINARY for s in range(a.n)], chunksize=5):
             out[ref, kind].append(rest)
     print("extra routes: how often it changed course in the air or after landing\n")
     print(f"{'version':<14} {'mark':<20} {'terrains':>8} {'can walk to it':>15} {'fight in 30 s':>14} {'extra routes':>13}")

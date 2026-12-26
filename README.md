@@ -24,7 +24,9 @@ FINAL FANTASY XIV tools and macros.
 
 - [Dalamud](https://goatcorp.github.io/) with:
   - **Something Need Doing**: repo `https://puni.sh/api/repository/croizat`
-  - **vnavmesh**: repo `https://puni.sh/api/repository/veyn`
+  - One of these for moving around:
+    - **vnavmesh**: repo `https://puni.sh/api/repository/veyn`
+    - **MappingTheRealm** 2.0 or newer: repo `https://love.puni.sh/ment.json`. It only works for this macro while vnavmesh is disabled. It builds a map the first time you visit a zone, and the macro waits for that (up to 2 minutes). To do it ahead of a hunt train, pick the zones in its setup wizard, or use `/mtr groundprebuild all`.
   - **BossMod** (optional, for the fight presets): `VBM AI` and `VBM Default`, or change the commands in settings
 - A plugin that handles cross-zone travel to the flag (the macro only moves you within the current map)
 - For follow mode: a plugin that mounts and dismounts for you, such as GiddyUp

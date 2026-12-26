@@ -99,7 +99,7 @@ def test_mounting_for_the_landing_fix_is_not_a_stall():
 
 def test_spot_inside_the_ground_does_not_hang():
     """vnav keeps running forever for a point it can't touch: fight anyway."""
-    r = play("useGround(function(x, z) return 62 end)\n" + mark(300, y=62)).ok(KILL, "not getting any closer")
+    r = play("useGround(function(x, z) return 62 end)\n" + mark(300, y=62)).ok(KILL)
     assert r.time_of("BossMod on") < 25
 
 

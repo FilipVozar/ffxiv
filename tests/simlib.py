@@ -6,6 +6,7 @@
 
 Environment:
     HUNTFLAG_MACRO    macro to test: a file, or a git revision (default: snd/HuntFlag.lua)
+    HUNTFLAG_NAV      "mtr" runs everything with MappingTheRealm in vnavmesh's place (sim/mtr.lua)
     HUNTFLAG_RECORD   append every scenario's chat lines and movement commands to this file
 """
 import os
@@ -18,7 +19,7 @@ import lupa.lua54 as lupa  # SND runs Lua 5.4; plain `import lupa` may pick anot
 
 TESTS = pathlib.Path(__file__).resolve().parent
 REPO = TESTS.parent
-SIM = {n: (TESTS / "sim" / f"{n}.lua").read_text() for n in ("game", "leader", "flight3d", "onfoot")}
+SIM = {n: (TESTS / "sim" / f"{n}.lua").read_text() for n in ("game", "leader", "flight3d", "onfoot", "mtr")}
 LEADER_NAME = "Test Leader"
 
 # logs movement commands next to the chat lines (for HUNTFLAG_RECORD)
@@ -61,6 +62,12 @@ def new_game(tempdir, macro=None, cfg=None):
     return lua, g
 
 
+def use_nav(lua, nav=None):
+    """Call this last, once the scenario is set up."""
+    if (nav or os.environ.get("HUNTFLAG_NAV")) == "mtr":
+        lua.execute(SIM["mtr"])
+
+
 class Result:
     def __init__(self, g):
         self.g = g
@@ -84,7 +91,7 @@ class Result:
 
 
 def play(setup="", *, leader=None, focus=True, before="", flight3d=False, flag=True,
-         saved_leader=None, last_flag=None, cfg=None, until=300, stop_after=0, world=None, macro=None):
+         saved_leader=None, last_flag=None, cfg=None, until=300, stop_after=0, world=None, macro=None, nav=None):
     """Run one scenario until the macro ends (but at least stop_after), or for `until` seconds.
 
     setup         Lua that sets the scene, run after everything is loaded
@@ -95,6 +102,7 @@ def play(setup="", *, leader=None, focus=True, before="", flight3d=False, flag=T
     saved_leader  age in seconds of the "followed last time" file
     last_flag     content of the previous run's flag file: "zone x z time killed"
     macro         the macro's text; default: the working copy or HUNTFLAG_MACRO
+    nav           "mtr" for MappingTheRealm instead of vnavmesh; default: HUNTFLAG_NAV
     world         function(lua, globals) that builds the world, for things Lua can't do
     """
     tempdir = tempfile.mkdtemp(prefix="huntflag_")
@@ -115,6 +123,7 @@ def play(setup="", *, leader=None, focus=True, before="", flight3d=False, flag=T
             g.LX, g.FOCUS = leader, focus
             lua.execute(SIM["leader"])
         lua.execute(setup)
+        use_nav(lua, nav)
         if os.environ.get("HUNTFLAG_RECORD"):
             lua.execute(RECORDER)
         # furthest we ever went back from our furthest x

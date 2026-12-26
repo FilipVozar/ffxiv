@@ -5,6 +5,7 @@ This is the number that matters. Compare it before and after every behaviour cha
     python3 tests/train.py                         100 trains with the working copy
     python3 tests/train.py b4c1987 -n 300          an older version (file or git revision) against it
     python3 tests/train.py --misses                explain every missed mark
+    python3 tests/train.py --mtr                   with MappingTheRealm instead of vnavmesh
     python3 tests/train.py --show 20 --following   print one train
 
 A train is 3-8 marks over two zones, at most two alive per zone as in the game. The conductor
@@ -15,6 +16,7 @@ once we stand still. A mark dies 12-30 s after we engage it, or after 4 minutes 
 import argparse
 import collections
 import multiprocessing as mp
+import os
 import random
 import re
 import shutil
@@ -110,6 +112,7 @@ def train(seed, following, macro):
         g.seedv = seed * 7 + 1
         lua.execute("marks = {" + ", ".join(f"{{ z = {z}, x = {x} }}" for z, x in marks) + "}")
         lua.execute(CONDUCTOR)
+        simlib.use_nav(lua)
         waits = {i: g.engaged[i] - g.flagAt[i] for i in range(1, len(marks) + 1) if g.engaged[i]}
         return len(marks), waits, simlib.Result(g)
     finally:
@@ -139,10 +142,13 @@ def main():
     a.add_argument("others", nargs="*", help="versions to compare with: files or git revisions")
     a.add_argument("-n", type=int, default=100, help="trains (each is played plain and following)")
     a.add_argument("--seed", type=int, default=1, help="first seed")
+    a.add_argument("--mtr", action="store_true", help="MappingTheRealm instead of vnavmesh")
     a.add_argument("--misses", action="store_true")
     a.add_argument("--show", type=int, metavar="SEED")
     a.add_argument("--following", action="store_true", help="with --show: with a leader to follow")
     a = a.parse_args()
+    if a.mtr:
+        os.environ["HUNTFLAG_NAV"] = "mtr"
     if a.show is not None:
         n, waits, result = train(a.show, a.following, simlib.load_macro(a.others[0] if a.others else None))
         print(result.text)

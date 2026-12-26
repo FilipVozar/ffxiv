@@ -7,11 +7,13 @@ run ends. It doesn't check that the macro does the right thing: that's pytest an
     python3 tests/fuzz.py -n 20000 --seed 7    more runs, other seeds
     python3 tests/fuzz.py --macro b4c1987      another version
     python3 tests/fuzz.py --cliffs             marks close by among cliffs and rocks, often on foot
+    python3 tests/fuzz.py --mtr                with MappingTheRealm instead of vnavmesh (also with --cliffs)
     python3 tests/fuzz.py --show 1279          print one run (add --cliffs if it was one of those)
 """
 import argparse
 import collections
 import multiprocessing as mp
+import os
 import pathlib
 import random
 import shutil
@@ -142,7 +144,7 @@ def cliff_scenario(r):
 
     for _ in range(r.randint(0, 4)):
         lua.append(f"at({r.uniform(0, 14):.2f}, function() {event()} end)")
-    return dict(cfg=cfg, seconds=150, world=simlib.SIM["onfoot"], events="\n".join(lua), leader=None, flight3d=False, saved=False)
+    return dict(cfg=cfg, seconds=300 if os.environ.get("HUNTFLAG_NAV") == "mtr" else 150, world=simlib.SIM["onfoot"], events="\n".join(lua), leader=None, flight3d=False, saved=False)
 
 
 def run(seed, macro, cliffs=False):
@@ -159,6 +161,12 @@ def run(seed, macro, cliffs=False):
             g.LX = s["leader"]
             lua.execute(simlib.SIM["leader"])
         lua.execute(s["events"])
+        simlib.use_nav(lua)
+        if os.environ.get("HUNTFLAG_NAV") == "mtr":
+            r = random.Random(f"mtr {seed}")
+            lua.execute(f"groundAt = {r.choice([-1, -1, 3, 20, 60, 1e9])}")
+            for _ in range(r.randint(0, 3)):
+                lua.execute(f"at({r.uniform(0, s['seconds'] * .6):.2f}, function() mtrRefuse = clock + {r.choice([.2, 1, 5, 20])} end)")
         lua.execute(f'startRun("run1") for i = 1, 20 * {s["seconds"]} do tick() if runs[1].done then break end end')
         res = simlib.Result(g)
         problems = [line.split(":", 2)[-1].strip() for line in res.lines if "ERROR" in line][:1]
@@ -184,9 +192,12 @@ def main():
     a.add_argument("-n", type=int, default=5000)
     a.add_argument("--seed", type=int, default=0, help="first seed")
     a.add_argument("--cliffs", action="store_true", help="marks close by among cliffs and rocks")
+    a.add_argument("--mtr", action="store_true", help="MappingTheRealm instead of vnavmesh")
     a.add_argument("--macro", help="file or git revision")
     a.add_argument("--show", type=int, metavar="SEED")
     a = a.parse_args()
+    if a.mtr:
+        os.environ["HUNTFLAG_NAV"] = "mtr"
     macro = simlib.load_macro(a.macro)
     if a.show is not None:
         _, problems, res = run(a.show, macro, a.cliffs)

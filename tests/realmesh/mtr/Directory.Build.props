@@ -1,0 +1,7 @@
+<Project>
+  <!-- keep build output out of the source folder; Work comes from ../../realmesh.py -->
+  <PropertyGroup Condition="'$(Work)' != ''">
+    <BaseIntermediateOutputPath>$(Work)obj/</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(Work)bin/</BaseOutputPath>
+  </PropertyGroup>
+</Project>

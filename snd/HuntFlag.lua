@@ -1,7 +1,7 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.14.0
+version: 1.15.0
 description: >-
   Hunt-train flag mover for A-rank trains (and, with no flag, follows your focus target, e.g. for FATEs). Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
@@ -9,8 +9,8 @@ description: >-
   BossMod on for the fight and off afterwards. Ignores repeated announcements
   of the same flag. Cross-zone travel is left to other plugins.
   https://github.com/FilipVozar/ffxiv
-plugin_dependencies:
-- vnavmesh
+  Needs vnavmesh or MappingTheRealm (one of them enabled).
+plugin_dependencies: []
 configs:
   Debug:
     default: true
@@ -350,11 +350,12 @@ local STUCK_GRACE   = cfg("StuckGraceMs", 1000) / 1000
 
 local ZONE_WAIT     = 900    -- seconds to wait to arrive in the flag's zone before giving up
 local NAV_CHECK_TIMEOUT = 8  -- seconds to wait for the navmesh to match where we stand
+local NAV_BUILD_TIMEOUT = 120 -- the same while MappingTheRealm builds a zone's ground map (first visit)
 local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local ROUTE_CAP     = 300    -- route estimate: ignore surfaces more than this above the higher end
 local PROFILE_CAP   = 600    -- straight-line flights: same, more generous (mountain ranges)
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.14.0"
+local VERSION       = "1.15.0"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"
@@ -387,8 +388,63 @@ do
     if SW and ok and sw then now = function() return sw.Elapsed.TotalSeconds end end
 end
 
+-- ----------------------- navigation plugin -----------------------
+-- vnavmesh, or MappingTheRealm (MTR), which answers vnavmesh's calls while that one is disabled.
+-- A call fails when neither is there (being updated, say), and MTR refuses moves for a moment while
+-- it reloads. That mustn't end the run: we carry on with the fallback, and log() reports it.
+-- pcall doesn't notice: SND's Lua (NLua 1.7.9) loses .NET errors inside a coroutine, which a macro is.
+-- The call then "returns" its own last argument, or a function if it has none. So `valid` checks
+-- what came back. Each lost error also stays on a small internal stack until the next yield, and
+-- 50 or so of them crash the game. So after a failed question we don't ask again for 0.1 s.
+-- Look IPC.vnavmesh.X up on every call, and pass exactly the arguments it takes.
+local navError, navErrors, navDownUntil = nil, {}, -1
+local function guard(name, fallback, valid, f)
+    return function(a, b, c)
+        if now() < navDownUntil then return fallback end
+        local ok, r = pcall(f, a, b, c)
+        if ok and valid(r) then return r end
+        navDownUntil = now() + 0.1
+        if not navErrors[name] then navErrors[name] = true; navError = name .. (ok and "" or ": " .. tostring(r)) end
+        return fallback
+    end
+end
+local function isBool(r) return type(r) == "boolean" end
+local function isNumber(r) return type(r) == "number" end
+local function isNil(r) return r == nil end
+local function isPoint(r) return r == nil or type(r) == "userdata" or type(r) == "table" end
+local nav = {
+    IsReady            = guard("IsReady", false, isBool, function() return IPC.vnavmesh.IsReady() end),
+    BuildProgress      = guard("BuildProgress", -1, isNumber, function() return IPC.vnavmesh.BuildProgress() end),
+    IsRunning          = guard("IsRunning", false, isBool, function() return IPC.vnavmesh.IsRunning() end),
+    PathfindInProgress = guard("PathfindInProgress", false, isBool, function() return IPC.vnavmesh.PathfindInProgress() end),
+    Stop               = guard("Stop", nil, isNil, function() return IPC.vnavmesh.Stop() end),
+    PointOnFloor       = guard("PointOnFloor", nil, isPoint, function(p, all, e) return IPC.vnavmesh.PointOnFloor(p, all, e) end),
+    NearestPoint       = guard("NearestPoint", nil, isPoint, function(p, e, ey) return IPC.vnavmesh.NearestPoint(p, e, ey) end),
+}
+-- these two return whether it accepted. MoveTo returns nothing if it did.
+do
+    local moveTo = guard("MoveTo", false, isNil, function(list, fly) return IPC.vnavmesh.MoveTo(list, fly) end)
+    local pathTo = guard("PathfindAndMoveTo", false, isBool, function(p, fly) return IPC.vnavmesh.PathfindAndMoveTo(p, fly) end)
+    nav.MoveTo = function(list, fly) return moveTo(list, fly) == nil end
+    -- (a lost error looks like `fly` here, so see if it's really planning)
+    nav.PathfindAndMoveTo = function(p, fly) return pathTo(p, fly) and (nav.PathfindInProgress() or nav.IsRunning()) end
+end
+-- Is it MTR? (vnavmesh isn't enabled, yet something answers for it)
+local function usingMTR()
+    local ok, there = pcall(function() return IPC.IsInstalled("vnavmesh") end)
+    return ok and there == false
+end
+
 -- ----------------------- helpers -----------------------
-local function log(msg) if DEBUG then yield("/echo [Hunt] " .. msg) end end
+local function log(msg)
+    if not DEBUG then return end
+    if navError then
+        local e = navError
+        navError = nil
+        yield("/echo [Hunt] navigation call failed, " .. e:gsub("%s+", " "):sub(1, 200))
+    end
+    yield("/echo [Hunt] " .. msg)
+end
 
 local function dist(ax, az, bx, bz) return math.sqrt((ax - bx)^2 + (az - bz)^2) end
 
@@ -419,7 +475,7 @@ end
 -- wait for any queued vnavmesh pathfind to finish, so new commands aren't rejected or overwritten
 local function waitNoPathfind()
     for _ = 1, 50 do
-        if not IPC.vnavmesh.PathfindInProgress() then return end
+        if not nav.PathfindInProgress() then return end
         yield(POLL)
     end
 end
@@ -471,11 +527,21 @@ local function me()
     return { x = q.X, y = q.Y, z = q.Z }
 end
 
+-- move along a List<Vector3>. vnavmesh always accepts; MTR can refuse for a moment.
+local function follow(list, fly)
+    for _ = 1, 20 do
+        if nav.MoveTo(list, fly) then return true end
+        yield(POLL)
+    end
+    log("couldn't start moving along the route")
+    return false
+end
+
 -- move along a list of { x, y, z } points
 local function movePoints(pts, fly)
     local list = ListV3()
     for _, pt in ipairs(pts) do list:Add(Vector3(pt.x, pt.y, pt.z)) end
-    IPC.vnavmesh.MoveTo(list, fly)
+    return follow(list, fly)
 end
 
 -- Plan a route without moving. Returns the task, or nil and why not.
@@ -566,7 +632,7 @@ if target and last and #last >= 4 and os.time() - last[4] < MEMORY then
         end
     end
 end
-log("HuntFlag " .. VERSION .. ", timer: " .. (now == os.clock and "os.clock" or "Stopwatch"))
+log("HuntFlag " .. VERSION .. ", timer: " .. (now == os.clock and "os.clock" or "Stopwatch") .. ", navigation: " .. (usingMTR() and "MappingTheRealm" or "vnavmesh"))
 
 -- Per-leg state (reset by the main loop for every flag we go to):
 --  killed      the leg's mark died (re-announcement matching gets strict, see above)
@@ -708,10 +774,7 @@ end
 -- still running, so keep trying for up to ~10 s.
 local function moveTo(x, y, z, fly)
     for _ = 1, 100 do
-        if not IPC.vnavmesh.PathfindInProgress() then
-            local ok, started = pcall(function() return IPC.vnavmesh.PathfindAndMoveTo(Vector3(x, y, z), fly) end)
-            if ok and started ~= false then return true end
-        end
+        if not nav.PathfindInProgress() and nav.PathfindAndMoveTo(Vector3(x, y, z), fly) then return true end
         yield(POLL)
     end
     log("vnav refused the path")
@@ -725,8 +788,8 @@ end
 -- Second result: how far from (x, z) that ground is (can be yalms, vnav looks around roughly).
 local function groundY(x, z, top, extent)
     top, extent = top or 1024, extent or 5
-    local g = IPC.vnavmesh.PointOnFloor(Vector3(x, top, z), false, extent)
-    if not g then g = IPC.vnavmesh.PointOnFloor(Vector3(x, top, z), true, extent) end
+    local g = nav.PointOnFloor(Vector3(x, top, z), false, extent)
+    if not g then g = nav.PointOnFloor(Vector3(x, top, z), true, extent) end
     if not g then return nil end
     return g.Y, dist(g.X, g.Z, x, z)
 end
@@ -737,16 +800,90 @@ end
 -- (BuildProgress stays >= 0 until that's done). Lookups in that window use the wrong
 -- terrain. So also check that there's floor right under the character.
 local Flying = 77
+-- Has MTR got this zone's ground map yet? Many small searches instead of a large one: it finds
+-- nothing when the search box touches a spot that changed since the map was made (an animated
+-- object, a door), and there's often one somewhere in the zone.
+local function groundMapThere()
+    local q = myPos()
+    for ring = 0, 400, 100 do
+        for i = 0, ring == 0 and 0 or 7 do
+            local a = math.rad(45 * i)
+            if nav.PointOnFloor(Vector3(q.X + ring * math.cos(a), 1024, q.Z + ring * math.sin(a)), true, 10) then return true end
+        end
+    end
+    return false
+end
 local function navmeshMatchesHere()
-    if not IPC.vnavmesh.IsReady() then return false end
-    local okP, prog = pcall(function() return IPC.vnavmesh.BuildProgress() end)
-    if okP and prog and prog >= 0 then return false end
+    if not nav.IsReady() then return false end
+    if (nav.BuildProgress() or -1) >= 0 then return false end
     local pl = Entity.Player
     if not pl then return false end
-    if Svc.Condition[Flying] then return true end          -- can't check the floor from mid-air
     local q = pl.Position
-    local g = IPC.vnavmesh.PointOnFloor(Vector3(q.X, q.Y + 3, q.Z), true, 3)
+    if Svc.Condition[Flying] then                          -- can't check the floor from mid-air
+        return not usingMTR() or groundMapThere()
+    end
+    local g = nav.PointOnFloor(Vector3(q.X, q.Y + 3, q.Z), true, 3)
     return g ~= nil and math.abs(g.Y - q.Y) < 4
+end
+
+local WALK_STEP = 0.5
+local MAX_STEP  = 1.2     -- height difference per step: steeper than any walkable slope (55 degrees)
+local NEAR_END  = 1.5     -- ground may be missing this close to the mark: it can stand right on an edge
+
+-- The ground right at (x, z), a quarter yalm around, and at most `dy` above or below y: its height,
+-- or nil. It takes both lookups, because each can return a point yalms away although there's
+-- ground right here: vnavmesh's PointOnFloor looks at every polygon whose bounding box is near,
+-- MappingTheRealm's NearestPoint gives the closest point in 3D, which is off sideways on a slope.
+local function groundAt(x, y, z, dy)
+    local function here(g)
+        return g and dist(g.X, g.Z, x, z) <= WALK_STEP / 2 and math.abs(g.Y - y) <= dy and g.Y or nil
+    end
+    return here(nav.NearestPoint(Vector3(x, y, z), WALK_STEP, dy))
+        or here(nav.PointOnFloor(Vector3(x, y + dy, z), true, WALK_STEP))
+end
+local function groundNear(x, y, z) return groundAt(x, y, z, MAX_STEP) end
+
+-- The ground under a mark or a player whose own height is `y` (not a ledge or deck near them).
+-- nil if there's none within 2.5 yalms.
+local function groundUnder(x, y, z)
+    local h = groundAt(x, y, z, 3)
+    if h then return h end
+    local n = nav.NearestPoint(Vector3(x, y, z), 2.5, 3)
+    if n and dist(n.X, n.Z, x, z) <= 2.5 and math.abs(n.Y - y) <= 3 then return n.Y end
+    local g, away = groundY(x, z, y + 2, 1)
+    return g and away <= 2.5 and g or nil
+end
+
+-- Wait for that. Returns false if `interrupted()` says so; second result: did we have to wait for
+-- MTR's ground map? MTR says it's ready once its flight map is. The ground map is built separately,
+-- which takes a while on the first visit to a zone, and until it's complete no lookup finds
+-- anything. Then we don't know how high the flag is or where to land, so it's worth waiting for.
+local noGroundMap = nil                                    -- the zone where that never came
+local function waitNavmesh(interrupted)
+    local start, building, noted = now(), false, false
+    while not navmeshMatchesHere() do
+        if interrupted and interrupted() then return false, building end
+        if not noted and now() - start > 5 and not nav.IsReady() then
+            noted = true
+            log("waiting for the navigation plugin to load this zone")
+        end
+        if now() - start > 2 and nav.IsReady() then
+            local here = Svc.ClientState.TerritoryType
+            local missing = usingMTR() and noGroundMap ~= here and not groundMapThere()
+            if missing and not building then
+                building = true
+                log("MappingTheRealm is still building this zone's ground map (first visit?), waiting for it")
+            end
+            if now() - start > (missing and NAV_BUILD_TIMEOUT or NAV_CHECK_TIMEOUT) then
+                if missing then noGroundMap = here end
+                log("couldn't confirm the navmesh matches this spot, continuing anyway")
+                break
+            end
+        end
+        yield(POLL)
+    end
+    if now() - start > 0.5 then log(string.format("navmesh ready after %.1fs", now() - start)) end
+    return true, building
 end
 
 -- The highest ground at (x, z), e.g. where a flag is. On a slope or beside a cliff, groundY's
@@ -755,10 +892,10 @@ end
 -- could be a cave.
 local function floorY(x, z)
     local y, away = groundY(x, z, 1024, 5)
-    if not y then return nil end
+    if not y or away < 0.1 then return y end               -- it's the ground right here
     for down = 0, math.max(10, 1.5 * away + 2), 2 do
-        local n = IPC.vnavmesh.NearestPoint(Vector3(x, y - down, z), 1, 1.2)
-        if n and dist(n.X, n.Z, x, z) <= 0.5 then return n.Y end
+        local h = groundAt(x, y - down, z, 1.2)
+        if h then return h end
     end
     return y
 end
@@ -785,29 +922,6 @@ end
 -- it in sight. vnav's mesh only has ground a character can walk on, and it stops 0.5y short of
 -- every wall, rock and ledge, on both sides. So along a line that crosses one, about a yalm
 -- of ground is missing: looking every half yalm, a quarter yalm around, finds that.
-local WALK_STEP = 0.5
-local MAX_STEP  = 1.2     -- height difference per step: steeper than any walkable slope (55 degrees)
-local NEAR_END  = 1.5     -- ground may be missing this close to the mark: it can stand right on an edge
-
--- The mesh within a quarter yalm of (x, z) and MAX_STEP of height y: its height, or nil.
--- Not groundY / PointOnFloor: that looks at every polygon whose bounding box is near, and can
--- return a point yalms away.
-local function groundNear(x, y, z)
-    local g = IPC.vnavmesh.NearestPoint(Vector3(x, y, z), WALK_STEP, MAX_STEP)
-    if g and dist(g.X, g.Z, x, z) <= WALK_STEP / 2 and math.abs(g.Y - y) <= MAX_STEP then return g.Y end
-    return nil
-end
-
--- The ground under a mark or a player whose own height is `y` (not a ledge or deck near them).
--- nil if there's none within 2.5 yalms.
-local function groundUnder(x, y, z)
-    local at = Vector3(x, y, z)
-    local n = IPC.vnavmesh.NearestPoint(at, 0.5, 3) or IPC.vnavmesh.NearestPoint(at, 2.5, 3)
-    if n and dist(n.X, n.Z, x, z) <= 2.5 and math.abs(n.Y - y) <= 3 then return n.Y end
-    local g, away = groundY(x, z, y + 2, 1)
-    return g and away <= 2.5 and g or nil
-end
-
 -- Walk from (x, y, z) in direction (dx, dz), at most `len` yalms. Returns how far that goes,
 -- the ground's height there, and its height at `at` yalms (if we got that far).
 local function walkLine(x, y, z, dx, dz, len, at)
@@ -1012,7 +1126,7 @@ end
 -- BossMod fighting or vnav flying on their own. Runs that did nothing leave both alone.
 -- (Older SND versions don't call it.)
 function OnStop()
-    if moved then pcall(function() IPC.vnavmesh.Stop() end) end
+    if moved then nav.Stop() end
     if bossmodOn then for _, cmd in ipairs(BOSSMOD_OFF) do yield(cmd) end end
 end
 
@@ -1118,8 +1232,7 @@ end
 local function steerTo(m, q)
     local x, y, z = landingSpot(m.x, m.z, q.X, q.Z, nil, m.y)
     local fly = Svc.Condition[Mounted] and Player.CanFly
-    local ok, started = pcall(function() return IPC.vnavmesh.PathfindAndMoveTo(Vector3(x, y or m.y, z), fly) end)
-    return ok and started ~= false and { x = x, y = y or m.y, z = z } or nil
+    return nav.PathfindAndMoveTo(Vector3(x, y or m.y, z), fly) and { x = x, y = y or m.y, z = z } or nil
 end
 
 local function finish(flightStart, d0, here)
@@ -1131,7 +1244,8 @@ local function finish(flightStart, d0, here)
     local lastSteer, repaths = -1e9, 0
     local markAt, checkedAt = nil, nil                   -- the mark's last position; where it was when we checked dest
     local landFixes = 0
-    local still, stillAt = nil, now()                    -- where we last moved, and when
+    local still, stillFor, stillAt = nil, 0, now()       -- where we last moved, how long we've stood there with
+                                                         -- a path running, and when we last looked
     local stalled = false                                -- vnav couldn't get us any closer
     local lastSeen, inRangeSince = -1e9, nil             -- for "mark already gone" with a flag waiting
     yield(POLL)
@@ -1170,7 +1284,7 @@ local function finish(flightStart, d0, here)
         -- a flag has no height, so near a cliff or under a bridge we'd land on the wrong
         -- level. The current path keeps running while vnav plans the new one.
         if STEER and mark and not arrivedAt and now() - lastSteer > 1
-           and not IPC.vnavmesh.PathfindInProgress() then
+           and not nav.PathfindInProgress() then
             local m = markAt
             local off = dist(m.x, m.z, destC.x, destC.z)
             local why = nil
@@ -1191,30 +1305,34 @@ local function finish(flightStart, d0, here)
             end
         end
 
-        -- vnav never gives up on a point it can't reach (a ledge above us on foot, a spot
-        -- inside a rock). Close to the mark or the spot and standing still for STALL seconds:
-        -- this is as far as it goes, carry on from here.
-        if not still or dist(q.X, q.Z, still.X, still.Z) > 1 or math.abs(q.Y - still.Y) > 1
-           or IPC.vnavmesh.PathfindInProgress() then
-            still, stillAt = q, now()
-        elseif not arrivedAt and now() - stillAt > STALL and IPC.vnavmesh.IsRunning()
-               and (dist(q.X, q.Z, dest.x, dest.z) <= ARRIVE_TOL
-                    or markAt and now() - lastSeen < 1 and dist(q.X, q.Z, markAt.x, markAt.z) <= 40) then
+        -- vnavmesh never gives up on a point it can't reach (a ledge above us on foot, a spot
+        -- inside a rock); MTR plans again every 1.5 s, a few times. Close to the mark or the spot
+        -- and standing still for STALL seconds (planning doesn't count): this is as far as it
+        -- goes, carry on from here.
+        if not still or dist(q.X, q.Z, still.X, still.Z) > 1 or math.abs(q.Y - still.Y) > 1 then
+            still, stillFor = q, 0
+        elseif nav.IsRunning() then
+            stillFor = stillFor + math.min(now() - stillAt, 0.5)      -- (not the time spent mounting etc.)
+        end
+        stillAt = now()
+        if not arrivedAt and stillFor > STALL
+           and (dist(q.X, q.Z, dest.x, dest.z) <= ARRIVE_TOL
+                or markAt and now() - lastSeen < 1 and dist(q.X, q.Z, markAt.x, markAt.z) <= 40) then
             log("not getting any closer, stopping here")
-            IPC.vnavmesh.Stop()
+            nav.Stop()
             repaths, still, stalled = 2, nil, true
-        elseif not arrivedAt and now() - stillAt > STALL and IPC.vnavmesh.IsRunning() and not Svc.Condition[Mounted] then
+        elseif not arrivedAt and stillFor > STALL and not Svc.Condition[Mounted] then
             -- stuck on foot further away: once we're out of combat, fly from here or give up
             if not Svc.Condition[InCombat] then
                 local air = readyToFly()
                 if superseded() or legInterrupted() then return end
                 log("can't get there on foot, " .. (air and "flying from here" or "stopping here"))
-                IPC.vnavmesh.Stop()
+                nav.Stop()
                 if air then moveTo(dest.x, dest.y or q.Y, dest.z, true) else repaths, stalled = 2, true end
             end
             still = nil
         end
-        if not arrivedAt and not IPC.vnavmesh.IsRunning() and not IPC.vnavmesh.PathfindInProgress() then
+        if not arrivedAt and not nav.IsRunning() and not nav.PathfindInProgress() then
             local off = dist(q.X, q.Z, dest.x, dest.z)
             if off > ARRIVE_TOL and repaths < 2 then
                 -- vnav stopped well short (failed path, stuck, user input): try again
@@ -1241,7 +1359,7 @@ local function finish(flightStart, d0, here)
             else
                 arrivedAt = now()
                 local secs = flightStart and (arrivedAt - flightStart) or 0
-                if LEARN and flightStart and off < 15 and secs > 3 and repaths == 0 and landFixes == 0 then
+                if LEARN and flightStart and off < 15 and secs > 3 and repaths == 0 and landFixes == 0 and stillFor < 1 then
                     local s = d0 / secs
                     FLY_SPEED, flyN = blend(FLY_SPEED, flyN, s), flyN + 1
                     saveLearned()
@@ -1406,7 +1524,7 @@ local function teleportTo(bestAeth)
     -- vnav and let the character settle first; then allow ~1.5 s for the cast to start
     -- and retry once before giving up.
     waitNoPathfind()
-    IPC.vnavmesh.Stop()
+    nav.Stop()
     local s0 = Entity.Player and Entity.Player.Position
     for _ = 1, 15 do
         yield(POLL)
@@ -1435,15 +1553,13 @@ local function teleportTo(bestAeth)
             loading = Svc.Condition[BetweenAreas]
         end
         while Svc.Condition[BetweenAreas] or not Player.Available do yield(POLL) end
-        local navStart = now()
-        while not navmeshMatchesHere() do
-            if now() - navStart > NAV_CHECK_TIMEOUT and IPC.vnavmesh.IsReady() then break end
-            yield(POLL)
-        end
+        local _, building = waitNavmesh()
         if loading then
             local s = now() - tpStart
-            TELEPORT_TIME, teleN = blend(TELEPORT_TIME, teleN, s), teleN + 1
-            saveLearned()
+            if not building then                          -- that's not what a teleport usually takes
+                TELEPORT_TIME, teleN = blend(TELEPORT_TIME, teleN, s), teleN + 1
+                saveLearned()
+            end
             log(string.format("teleport took %.1fs (avg %.1fs)", s, TELEPORT_TIME))
         else
             log("teleport cast interrupted, flying from here")
@@ -1463,7 +1579,7 @@ end
 local function closeFlag(p, d, fresh)
     if d > VISIBLE_RANGE then return false end
     waitNoPathfind()
-    if IPC.vnavmesh.IsRunning() then IPC.vnavmesh.Stop() end    -- e.g. still flying from the last leg
+    if nav.IsRunning() then nav.Stop() end    -- e.g. still flying from the last leg
     local mark = nil
     for i = 1, (fresh or leg.fresh) and math.max(30, TARGET_WAIT * 10) or 15 do
         if superseded() or legInterrupted() then return true end
@@ -1739,7 +1855,7 @@ local function flyLong(p, d)
         local t, q = now(), myPos()
         traveled = math.max(traveled, along(q.X, q.Z))
         local r = dist(q.X, q.Z, target.x, target.z)
-        local idle = not IPC.vnavmesh.IsRunning() and not IPC.vnavmesh.PathfindInProgress()
+        local idle = not nav.IsRunning() and not nav.PathfindInProgress()
 
         if state == "pending" then
             if r < 40 and (idle or r < 10) then break end   -- made it without the plan
@@ -1821,7 +1937,7 @@ local function flyLong(p, d)
 
     local here = myPos()
     local nearFlag = dist(here.X, here.Z, target.x, target.z) < 40
-    local headingIn = directSent and (IPC.vnavmesh.IsRunning() or IPC.vnavmesh.PathfindInProgress())
+    local headingIn = directSent and (nav.IsRunning() or nav.PathfindInProgress())
     if plan.state ~= "joined" and plan.state ~= "pending" and not nearFlag and not headingIn then
         -- No usable background plan: hand over the old way. Plan from a point
         -- PLAN_LEAD seconds ahead on our line, keep flying straight while it plans,
@@ -1859,7 +1975,7 @@ local function flyLong(p, d)
                         note = string.format(", joined %.0fy from you, skipped %d of %d", j.dist, j.skipped, #pts)
                     else
                         waitNoPathfind()
-                        IPC.vnavmesh.MoveTo(raw, true)
+                        follow(raw, true)
                     end
                     switched = true
                     log(string.format("vnav path ready in %.1fs (planned %.0fy ahead%s)", now() - t0, lead, note))
@@ -1877,7 +1993,7 @@ local function flyLong(p, d)
             -- stop first: vnav plans from where we are when asked and then follows the
             -- path from there, so flying on meanwhile would mean flying back
             log(string.format("planned hand-over failed (%s), stopping and letting vnav plan from here", why))
-            IPC.vnavmesh.Stop()
+            nav.Stop()
             goTarget(true)
         end
     end
@@ -1899,9 +2015,9 @@ local function handle()
           or Svc.Condition[BetweenAreas] or not Player.Available do
         leg.fresh = true                                      -- objects may still be loading when we get there
         if superseded() then return end
-        if stopNav and not IPC.vnavmesh.PathfindInProgress() then  -- a path still being planned starts once it's ready
+        if stopNav and not nav.PathfindInProgress() then  -- a path still being planned starts once it's ready
             stopNav = false
-            if IPC.vnavmesh.IsRunning() then IPC.vnavmesh.Stop() end
+            if nav.IsRunning() then nav.Stop() end
         end
         if not waitNoted and now() - waitStart > 5 then
             waitNoted = true
@@ -1916,16 +2032,7 @@ local function handle()
     leg.waitingForZone, leg.reached = false, true
 
     -- ----------------------- 2. navmesh loaded (and really this zone's) -----------------------
-    local navStart = now()
-    while not navmeshMatchesHere() do
-        if superseded() then return end
-        if now() - navStart > NAV_CHECK_TIMEOUT and IPC.vnavmesh.IsReady() then
-            log("couldn't confirm the navmesh matches this spot, continuing anyway")
-            break
-        end
-        yield(POLL)
-    end
-    if now() - navStart > 0.5 then log(string.format("navmesh ready after %.1fs", now() - navStart)) end
+    if not waitNavmesh(superseded) then return end
 
     -- where we are and how far the flag is; nil if the leg is over (new flag, loading screen)
     local function whereAmI()
@@ -1956,7 +2063,7 @@ local function handle()
             yield(POLL)
         end
         waitNoPathfind()
-        IPC.vnavmesh.Stop()
+        nav.Stop()
         p, d = whereAmI()
         if not p or closeFlag(p, d, false) then return end
     end
@@ -2132,14 +2239,16 @@ local function followLeader(allowSaved)
         local d = dist(L.x, L.z, p0.dest.x, p0.dest.z)
         if p0.zone ~= Svc.ClientState.TerritoryType or d > 30 then return end   -- they moved on
         waitNoPathfind()
-        local okM = pcall(function()
-            if not pts then IPC.vnavmesh.MoveTo(raw, p0.fly) return end
+        local going
+        if pts then
             local _, j = closestOnRoute(pts, me())
             local rest = {}
             for i = math.min(j + 1, #pts), #pts do rest[#rest + 1] = pts[i] end
-            movePoints(rest, p0.fly)
-        end)
-        if okM then dest, destFly = p0.dest, p0.fly end
+            going = movePoints(rest, p0.fly)
+        else
+            going = follow(raw, p0.fly)
+        end
+        if going then dest, destFly = p0.dest, p0.fly end
     end
 
     local function onGround(L)
@@ -2149,7 +2258,8 @@ local function followLeader(allowSaved)
 
     local function stopMoving()
         plan, dest = nil, nil
-        if IPC.vnavmesh.IsRunning() then IPC.vnavmesh.Stop() end
+        -- (MTR re-plans by itself when it's stuck: then it's planning, not running)
+        if nav.IsRunning() or nav.PathfindInProgress() then nav.Stop() end
     end
 
     local function step()
@@ -2231,10 +2341,10 @@ local function followLeader(allowSaved)
                 end)
             end
             -- the fight moved away from us: go back to the leader
-            if sameZone and d > FIGHT_STAY and not Svc.Condition[Casting] and not IPC.vnavmesh.IsRunning()
-               and not IPC.vnavmesh.PathfindInProgress() then
+            if sameZone and d > FIGHT_STAY and not Svc.Condition[Casting] and not nav.IsRunning()
+               and not nav.PathfindInProgress() then
                 local fly = Svc.Condition[Mounted] and Player.CanFly
-                pcall(function() IPC.vnavmesh.PathfindAndMoveTo(Vector3(L.x, L.y, L.z), fly) end)
+                nav.PathfindAndMoveTo(Vector3(L.x, L.y, L.z), fly)
             end
             return
         end
@@ -2286,9 +2396,9 @@ local function followLeader(allowSaved)
             end
         end
         local fly = Svc.Condition[Mounted] and Player.CanFly
-        local running = IPC.vnavmesh.IsRunning() or IPC.vnavmesh.PathfindInProgress()
+        local running = nav.IsRunning() or nav.PathfindInProgress()
         local drift = dest and dist(dest.x, dest.z, L.x, L.z) or math.huge
-        if not plan and now() - lastPlan > 1.5 and not IPC.vnavmesh.PathfindInProgress()
+        if not plan and now() - lastPlan > 1.5 and not nav.PathfindInProgress()
            and (not running or not dest or drift > math.max(10, d * 0.15) or destFly ~= fly) then
             lastPlan = now()
             -- beside them on the ground; straight to them if they're in the air
@@ -2309,7 +2419,7 @@ local function followLeader(allowSaved)
         local f = step()
         if f then
             waitNoPathfind()
-            IPC.vnavmesh.Stop()                  -- don't fly on (it would cancel a teleport)
+            nav.Stop()                  -- don't fly on (it would cancel a teleport)
             if fighting then bossmod(false) end
             log(string.format("new flag (zone %d): hunting it, then back to following %s", f.zone, name))
             return f
@@ -2318,6 +2428,16 @@ local function followLeader(allowSaved)
 end
 
 -- ----------------------- main loop -----------------------
+do  -- (the metadata can't say "one of these two", so SND doesn't check this for us)
+    local start = now()
+    while not isBool(select(2, pcall(function() return IPC.vnavmesh.IsReady() end))) do      -- (see guard)
+        if now() - start > 10 then                           -- one of them may just be loading
+            yield("/echo [Hunt] HuntFlag needs vnavmesh or MappingTheRealm. Enable one of them (for MappingTheRealm, disable vnavmesh, and don't turn off its bridge with /mtr vnavipc).")
+            return
+        end
+        yield("/wait 0.5")
+    end
+end
 if idleStart then
     -- nothing new to hunt: follow
     settle(lastFlags)

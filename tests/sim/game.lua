@@ -74,7 +74,14 @@ luanet = { load_assembly = function() end, import_type = function(n)
 end }
 
 -- ---------------------------------------------------------------- vnavmesh
-IPC = { vnavmesh = {
+-- What a macro gets from a call that fails (no plugin, or it throws): no Lua error! SND's NLua 1.7.9
+-- loses .NET errors inside a coroutine. The call returns its own last argument, or itself.
+function callFails(...)
+    local n = select("#", ...)
+    if n == 0 then return callFails end
+    return (select(n, ...))
+end
+IPC = { IsInstalled = function(name) return name == "vnavmesh" end, vnavmesh = {
     IsReady = function() return true end,
     BuildProgress = function() return buildProgress or -1 end,
     PathfindInProgress = function() return false end,
@@ -115,6 +122,7 @@ end
 -- Like the real vnav: one query at a time, later ones wait. costFn(from, to) = seconds.
 function useQueue(costFn, routeFn)
     local busyUntil, pending = 0, nil
+    cancelPending = function() pending = nil end                         -- MTR can, vnavmesh can't
     local function enqueue(f, to)
         local fin = math.max(clock, busyUntil) + costFn(f, to)
         busyUntil = fin
@@ -173,7 +181,7 @@ function useGround(levelAt)
         end
         ground = levelAt(px, pz) or ground
         local g = ground
-        if moving and not onFoot() then py = g + 30                      -- in flight
+        if (moving or replanning) and not onFoot() then py = g + 30      -- in flight
         else py = (not onFoot() and lastY - g > 0.5 and lastY - g < 30) and lastY or g end    -- can end up hovering
     end
 end
@@ -193,12 +201,13 @@ function useTerrain(levelAt)
     end
     onMesh = mesh
     IPC.vnavmesh.PointOnFloor = function(p, _, e)
-        local best = nil
+        local best = nil                                                 -- the highest around, wherever that is
         for ix = -2, 2 do for iz = -2, 2 do
-            local h = mesh(p.X + ix * e / 2, p.Z + iz * e / 2)
-            if h and h <= p.Y and (not best or h > best) then best = h end
+            local x, z = p.X + ix * e / 2, p.Z + iz * e / 2
+            local h = mesh(x, z)
+            if h and h <= p.Y and (not best or h > best.Y or h == best.Y and ix == 0 and iz == 0) then best = V(x, h, z) end
         end end
-        return best and V(p.X, best, p.Z) or nil
+        return best
     end
     IPC.vnavmesh.NearestPoint = function(p, e, ey)
         local best, bestD = nil, math.huge

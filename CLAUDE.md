@@ -10,22 +10,25 @@ FINAL FANTASY XIV macros by Filip. The one that matters is **HuntFlag** (`snd/Hu
 
 ```
 pip install -r tests/requirements.txt
-python3 -m pytest -q tests                    # ~140 scenarios, half a minute
+python3 -m pytest -q tests                    # ~170 scenarios, 1-2 minutes with both mesh libraries built
 python3 tests/train.py HEAD                   # whole hunt trains: % of called marks fought, HEAD vs working copy
 python3 tests/fuzz.py                         # random runs: no crash, no hang, BossMod and vnav off at the end
 python3 tests/fuzz.py --cliffs                # the same for marks close by among cliffs and rocks, often on foot
 python3 tests/compare.py HEAD                 # exactly which scenarios behave differently from HEAD
 python3 tests/realmesh.py HEAD                # landing next to cliffs, rocks and on hills, on a real navmesh
 HUNTFLAG_MACRO=b4c1987 python3 -m pytest -q tests     # run the tests against any older version
+HUNTFLAG_NAV=mtr python3 -m pytest -q tests          # everything with MappingTheRealm in vnavmesh's place
 ```
+
+The macro has to work with both navigation plugins, so run the tools once more for MappingTheRealm (MTR): the last line above, and `--mtr` for `train.py`, `fuzz.py` and `realmesh.py`.
 
 `train.py --misses` explains missed marks; `train.py --show SEED [--following]` and `fuzz.py --show SEED` print one run. A failing pytest prints that scenario's whole log.
 
 Reference values: `train.py -n 500 --seed 20000` gives 99.9% for 1.13.0 and 97-98% for 1.12.0 (`b4c1987`). The remaining misses are the known limit below.
 
-`realmesh.py -n 100` gives 100% "can walk to it" on all terrain for 1.14.0, and 32% next to cliffs for 1.13.0 (`5cb52d4`). The first run downloads and compiles Recast (needs git, g++ and network, about a minute). Until then pytest skips `test_realmesh.py`.
+`realmesh.py -n 100` gives 100% "can walk to it" on all terrain since 1.14.0, and 32% next to cliffs for 1.13.0 (`5cb52d4`). The first run downloads and compiles Recast (needs git, g++ and network, about a minute). `--mtr` compiles MTR's own mesh code instead (needs clang and the .NET 10 SDK: `apt install dotnet-sdk-10.0`) and is about 5 times slower. "Extra routes" on ordinary ground should stay around 10 per 400 flights. Until they've been built, pytest skips those tests in `test_realmesh.py`.
 
-**What the simulator doesn't know** (`tests/sim/game.lua`): the ground is flat at Y=60 unless a scenario changes it, flying is 2D at a constant 40 y/s (3D only with `flight3d=True`), and vnavmesh is idealised. `useTerrain(levelAt)` gives cliffs, rocks and holes, but its mesh is *better behaved than the real one*: the first 1.14.0 passed every test here and still landed in the wrong place in about half of the cliff cases on a real mesh. So check anything that asks vnav about the ground with `realmesh.py`. That uses the real library and vnavmesh's lookup code, but on generated terrain that's much rougher than the game's. So its numbers are for comparing versions; they don't say how often it happens in game. Neither proves anything about real landings, targeting range, BossMod or teleport timing. For those, ask Filip to try it in game and paste the debug log.
+**What the simulator doesn't know** (`tests/sim/game.lua`): the ground is flat at Y=60 unless a scenario changes it, flying is 2D at a constant 40 y/s (3D only with `flight3d=True`), and vnavmesh is idealised. `sim/mtr.lua` adds how MTR differs. `useTerrain(levelAt)` gives cliffs, rocks and holes, but its mesh is *better behaved than the real one*: the first 1.14.0 passed every test here and still landed in the wrong place in about half of the cliff cases on a real mesh. So check anything that asks vnav about the ground with `realmesh.py`. That uses the real library and vnavmesh's lookup code, but on generated terrain that's much rougher than the game's. So its numbers are for comparing versions; they don't say how often it happens in game. Neither proves anything about real landings, targeting range, BossMod or teleport timing. For those, ask Filip to try it in game and paste the debug log.
 
 ## Changing the macro
 
@@ -75,7 +78,20 @@ Checked in the source of [SND](https://github.com/Jaksuhn/SomethingNeedDoing) (`
 - vnav counts a route as done only within 0.25 y of the last point, in 3D. A point it can't touch (inside a rock, up a ledge on foot) keeps `IsRunning()` true forever. That's what the stall check in `finish()` is for.
 - The mesh has only walkable ground (slope up to 55 degrees, in practice with holes from about 46; steps up to 0.5 y) and stops 0.5 y short of walls, rocks and ledges, on both sides. So every obstacle leaves a gap of about 1 y.
 - `IsReady()` means *a* mesh is loaded, maybe still the previous zone's: use `navmeshMatchesHere()`.
+- **When `IPC.vnavmesh.X` fails, a macro gets no Lua error, and `pcall` returns true.** NLua 1.7.9 (in SND) puts the .NET error on the wrong Lua stack inside a coroutine (`Lua.SetPendingException`), and every macro is one. The call returns its own last argument, or a function if it has none. So always go through the macro's `nav.X`, which checks the type of what comes back.
+- **Never repeat a failing call without a yield:** those lost errors pile up until the next yield. 40 were fine, 50 crashed the process (checked with NLua built from source, in and out of a macro). `callFails` in the simulator behaves like such a call, but doesn't crash.
 - Never use `/vnav flyflag` or `moveflag`: they follow whatever flag is on the map now.
+
+**MappingTheRealm** ([source](https://github.com/PunishXIV/MappingTheRealm), read at 2.0.0.2, `75b762c`; it changes daily)
+- Began as a vnavmesh fork. While vnavmesh is disabled it registers most of vnavmesh's calls itself (`Compatibility/LegacyNavigationIpc.cs`), including all the ones we use. That's meant for a "migration phase", so it may go away. SND has no module for MTR's own calls (as of `dde8f3a`).
+- So `plugin_dependencies` must not list vnavmesh: SND won't start the macro without it, and MTR doesn't answer with it. Keep the empty list `[]`: on an update SND keeps the saved value of every metadata field that's missing (`MetadataParser.ParseMetadata`).
+- Same mesh rules as vnavmesh: body radius 0.5 y, steps up to 0.51 y, slopes up to 55 degrees. But its mesh reaches right up to the top edge of a drop, where vnavmesh stops 0.5 y short.
+- `realmesh.py --mtr` can show a rare miss next to a wavy cliff (seed 43): the line passes 0.24 y beside the edge. A character is wider than that and walks over it, the check in `straight_walk` is stricter.
+- `IsReady()` and `BuildProgress()` are only about the flight map. The ground map is separate and appears all at once when complete; before that every lookup returns nil (`waitNavmesh`).
+- `PointOnFloor` prefers the ground exactly at (x, z), so it's better than vnavmesh's. `NearestPoint` is worse: the closest point in 3D, up to 0.9 y off sideways on a slope. `groundAt` asks both.
+- `PointOnFloor` returns nil when its search box touches a spot that changed since the map was made (an animated object, a door), so only search small areas (`groundMapThere`).
+- `MoveTo` throws and `PathfindAndMoveTo` returns false while it reloads or travels between zones.
+- Standing still for 1.5 s with a route, it stops and plans again to the end of that route, 3 times per place. Meanwhile `IsRunning()` is false and `PathfindInProgress()` true. A new `MoveTo` or `Stop` cancels that.
 
 **Around it:** HuntTrainAssistant runs `/snd run "HuntFlag"` for every conductor flag and does the cross-zone teleports (we must stand still for those). GiddyUp mounts and dismounts in follow mode. BossMod presets are switched with `/vbm ar activate|deactivate`.
 
@@ -93,6 +109,7 @@ Checked in the source of [SND](https://github.com/Jaksuhn/SomethingNeedDoing) (`
 - A new mark within 5 y of one killed in the last `DuplicateMemory` seconds is taken for a re-post, e.g. in the next instance of a zone. The macro can't tell instances apart.
 - A far-away flag with no mark ("next train starts here") still makes you fly there. Accepted for now.
 - During the fight BossMod positions the character. If the mark is pulled up or down a cliff then, the macro doesn't help.
+- With MTR's ground map turned off for a zone (or failed), every new run there waits 2 minutes before it carries on without it.
 - An old flag in another zone is waited for (15 min) before following starts. Clearing the flag first avoids it.
 - Follow mode, in a FATE fight: a flag for another zone turns BossMod off and waits for the teleport, though you're still in combat and can't teleport. Not decided what it should do.
 - **Known spawn points** (parked): precomputed routes, better fly-or-teleport choices, recognising flags without a mark. Data: HuntHelper's `SpawnPointData.json` (MIT).
