@@ -7,7 +7,8 @@
 --   moving, wps           vnav's current path (list of waypoints)
 --   loading, playerGone   loading screen (condition 45); no player object
 --   combatUntil, bossOn   in combat until this time; are the BossMod presets on
---   mobs[slot]            the object table, see addMob()
+--   mobs[slot]            the object table, see addMob() and addS()
+--   attack()              the player presses an attack: starts the global cooldown (and combat)
 --   Flag, Instances.Map   the map flag
 --   log                   every command the macro yielded, with its time
 --   at(t, fn)             run fn at time t
@@ -43,17 +44,35 @@ Svc = {
     AetheryteList = {}, Objects = { Length = 10 },
 }
 Player = { Available = true, CanFly = true }
-Actions = { Teleport = function() end }
+gcdAt = -99
+gcdIdle = 0              -- what the elapsed time reads as while the cooldown isn't running (0 or 2.5, we don't know)
+Actions = { Teleport = function() end,
+            GetActionInfo = function(id) return { RealRecastTimeElapsed = clock - gcdAt < 2.5 and clock - gcdAt or gcdIdle, RealRecastTime = 2.5 } end }
 curTarget = nil
 mobs = {}
 
 -- a hunt mark at (x, 60, 0) in zone z
 function addMob(slot, name, id, z, x, hp)
     local o = { Name = name, Type = "BattleNpc", EntityId = id, zone = z, Position = V(x, 60, 0),
-                CurrentHp = hp, IsTargetable = true, IsHostile = true, HuntRank = 2 }
+                CurrentHp = hp, MaxHp = hp, IsTargetable = true, IsHostile = true, HuntRank = 2, HitboxRadius = 5 }
     o.SetAsTarget = function(self) curTarget = self end
     mobs[slot] = setmetatable(o, { __index = function(t, k)
         if k == "DistanceTo" then return math.sqrt((t.Position.X - px)^2 + (t.Position.Z - pz)^2) end end })
+end
+-- An S rank. S ranks attack whoever comes within 10 y of their hitbox: closestToS is the closest we got to that edge.
+closestToS = 999
+function addS(slot, name, id, x, hitbox)
+    addMob(slot, name, id, 100, x, 100)
+    local s = mobs[slot]
+    s.HuntRank, s.HitboxRadius = 3, hitbox or 9
+    local t = tick
+    tick = function() t()
+        if mobs[slot] == s and s.CurrentHp > 0 and s.zone == zone then closestToS = math.min(closestToS, s.DistanceTo - s.HitboxRadius) end
+    end
+end
+function attack(mob)
+    curTarget = mob; gcdAt = clock; combatUntil = clock + 5
+    if mob then mob.CurrentHp = mob.CurrentHp * 0.99 end
 end
 Entity = setmetatable({}, { __index = function(_, k)
     if k == "Player" then if playerGone then return nil end return { Name = playerName, Position = V(px, py, pz) } end

@@ -1,13 +1,13 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.15.1
+version: 1.16.0
 description: >-
   Hunt-train flag mover for A-rank trains (and, with no flag, follows your focus target, e.g. for FATEs). Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
   aetheryte on the same map first), targets the A rank at the flag, and turns
-  BossMod on for the fight and off afterwards. Ignores repeated announcements
-  of the same flag. Cross-zone travel is left to other plugins.
+  BossMod on for the fight and off afterwards. At an S rank it waits at a distance
+  until you attack it yourself. Ignores repeated announcements of the same flag. Cross-zone travel is left to other plugins.
   https://github.com/FilipVozar/ffxiv
   Needs vnavmesh or MappingTheRealm (one of them enabled).
 plugin_dependencies: []
@@ -91,7 +91,7 @@ configs:
     choices: [A, S, B, Any]
     is_choice: true
     section: Targeting
-    description: Which hunt rank to target.
+    description: Which hunt rank to target. S ranks are never attacked automatically, whatever you choose here. The macro waits near them until you attack.
   TargetRadius:
     default: 60
     type: int
@@ -355,7 +355,7 @@ local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local ROUTE_CAP     = 300    -- route estimate: ignore surfaces more than this above the higher end
 local PROFILE_CAP   = 600    -- straight-line flights: same, more generous (mountain ranges)
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.15.1"
+local VERSION       = "1.16.0"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"
@@ -655,8 +655,12 @@ log("HuntFlag " .. VERSION .. ", timer: " .. (now == os.clock and "os.clock" or 
 -- Per-leg state (reset by the main loop for every flag we go to):
 --  killed      the leg's mark died (re-announcement matching gets strict, see above)
 --  interrupted the leg was cut short by a zone change / loading screen: redo it
+--  atS         waiting at an S rank: the zone's A rank can be close by, so S.ownFlag() decides which
+--              flags are re-announcements. ownFlag: the latest one that was
+--  leftS       we left a living S rank: its own flag still counts when it's posted again
 local leg = { startZone = 0, noted = false, killed = false, interrupted = false }
 local fightPos = nil      -- current position of the mark being fought
+local S = {}              -- everything about S ranks
 local seen = {}           -- flags recognised as re-announcements of the current target
 local queued = nil        -- the latest genuinely new flag, kept even if the map flag changes back
 local settled = {}        -- flags dealt with: { zone, x, z, r = match radius, seen = last on the map }
@@ -691,7 +695,11 @@ local function owns(f)
     for _, s in ipairs(seen) do
         -- a loose match (made while travelling) only counts if the mark was actually
         -- fought: if it was never found, that flag may well be the zone's other A rank
-        if near(f, s, KILLED_LEEWAY) and not (s.loose and leg.notFound) then return true end
+        if near(f, s, KILLED_LEEWAY) and not (s.loose and (leg.notFound or leg.atS)) then return true end
+    end
+    if leg.atS then
+        leg.ownFlag = S.ownFlag(f) and f or nil
+        return leg.ownFlag ~= nil
     end
     if leg.killed then return false end
     if fightPos then
@@ -710,9 +718,9 @@ end
 -- was found, see owns(). A flag we never got to is only the same if it's re-posted exactly.)
 local function legFlags()
     local list = { { zone = target.zone, x = target.x, z = target.z,
-                     r = (leg.killed or not leg.reached) and KILLED_LEEWAY or LEEWAY } }
+                     r = (leg.killed or leg.atS or not leg.reached) and KILLED_LEEWAY or LEEWAY } }
     for _, s in ipairs(seen) do
-        if not (s.loose and leg.notFound) then
+        if not (s.loose and (leg.notFound or leg.atS)) then
             list[#list + 1] = { zone = s.zone, x = s.x, z = s.z, r = KILLED_LEEWAY }
         end
     end
@@ -732,7 +740,7 @@ local lastTouch = 0
 local function touch(force)
     if force or os.time() - lastTouch >= 2 then
         lastTouch = os.time()
-        local nums = { target.zone, target.x, target.z, lastTouch, leg.killed and 1 or 0 }
+        local nums = { target.zone, target.x, target.z, lastTouch, (leg.killed or leg.atS) and 1 or 0 }
         for i, s in ipairs(legFlags()) do
             if i > 1 then nums[#nums + 1] = s.x; nums[#nums + 1] = s.z end
         end
@@ -1031,14 +1039,20 @@ end
 -- ----------------------- targeting -----------------------
 -- Finds the hunt mark nearest the flag: a BattleNpc that is a NotoriousMonster of
 -- TARGET_RANK, alive, hostile, targetable, within TARGET_RADIUS of the flag.
--- Anything else (players, other mobs, other ranks, a mark elsewhere) is ignored.
+-- Anything else (players, other mobs, other ranks, a mark elsewhere) is ignored. S ranks are
+-- found whatever TARGET_RANK is, but not targeted: see S.gather().
 local trackId = nil       -- EntityId of the mark once found; followed even if it moves away from the flag
 local trackIdx = nil      -- its slot in the object table (saves scanning the whole table every time)
 local SAME_SPOT = 5       -- yalms: this close to the flag, no other mark can be a better match
 local trackD = nil        -- how far it was from the flag when we chose it
 local tgt = { done = false, errors = 0, lastSetId = nil, clears = 0 }    -- targeting state, see targetStep()
+S.rank, S.atFlag = 3, 15    -- see S.gather() for S ranks. (SS ranks have the same number.)
+function S.is(e)
+    local ok, yes = pcall(function() return e.HuntRank == S.rank end)
+    return ok and yes == true
+end
 
--- a living hunt mark of TARGET_RANK, at most `radius` from (x, z)?  Returns the distance.
+-- a living hunt mark of TARGET_RANK (or an S rank), at most `radius` from (x, z)?  Returns the distance.
 -- (Distance first: looking up the rank searches a game data sheet.)
 local function markNear(e, x, z, radius)
     if not e or not string.find(tostring(e.Type), "BattleNpc", 1, true) then return nil end
@@ -1046,7 +1060,7 @@ local function markNear(e, x, z, radius)
     local dd = dist(pos.X, pos.Z, x, z)
     if dd >= radius or e.CurrentHp <= 0 or not e.IsTargetable or not e.IsHostile then return nil end
     local rank = e.HuntRank
-    if rank > 0 and (TARGET_RANK == nil or rank == TARGET_RANK) then return dd end
+    if rank > 0 and (TARGET_RANK == nil or rank == TARGET_RANK or rank == S.rank) then return dd end
     return nil
 end
 
@@ -1065,6 +1079,8 @@ end
 -- the flag: the zone's other A rank may be on our side of it. So keep looking, and change
 -- over if one turns up nearer to the flag than the chosen one was when we chose it. (Not
 -- nearer than it is now: ours may have been pulled away from the flag since.)
+-- An S rank only beats another mark if it's right at the flag (S.atFlag): fights pull A ranks
+-- away from their flag, and waiting at the S rank would mean missing one.
 local function findMark()
     local cur, curPos = nil, nil
     if trackId then
@@ -1072,21 +1088,23 @@ local function findMark()
         if cur and cur.CurrentHp > 0 then curPos = cur.Position else cur = nil end
     end
     if not cur or trackD > SAME_SPOT then
-        local best, bestD, bestIdx = nil, cur and trackD - SAME_SPOT or TARGET_RADIUS, nil
+        local best, bestD, bestIdx, bestAway = nil, cur and trackD - SAME_SPOT or 2 * TARGET_RADIUS, nil, nil
         for idx = 0, Svc.Objects.Length - 1 do
             local e = Entity[idx]
-            local dd = markNear(e, target.x, target.z, bestD)
-            if dd and e.EntityId ~= trackId then best, bestD, bestIdx = e, dd, idx end
+            local away = markNear(e, target.x, target.z, math.min(bestD, TARGET_RADIUS))
+            local dd = away and away > S.atFlag and S.is(e) and away + TARGET_RADIUS or away
+            if dd and dd < bestD and e.EntityId ~= trackId then best, bestD, bestIdx, bestAway = e, dd, idx, away end
         end
         if best then
-            local note = cur and string.format("%s is closer to the flag (%.0fy) than %s, going for that one", best.Name, bestD, cur.Name)
+            local note = cur and (S.is(cur) and string.format("%s is here too, going for that one instead of the S rank", best.Name)
+                or string.format("%s is closer to the flag (%.0fy) than %s, going for that one", best.Name, bestAway, cur.Name))
             trackId, trackIdx, trackD = best.EntityId, bestIdx, bestD
             if note then
                 tgt = { done = false, errors = 0, lastSetId = nil, clears = 0 }
                 log(note)
                 best = entityById(trackId)                      -- the log line took a few frames
             end
-            return best, bestD
+            return best, bestAway
         end
     end
     if cur then return cur, dist(curPos.X, curPos.Z, target.x, target.z) end
@@ -1191,7 +1209,8 @@ end
 
 -- Fight: BossMod on, follow the mark until it dies (or zone change / timeout), BossMod off.
 -- A new flag during the fight doesn't end it: the main loop goes there after the kill.
-local function fight(id)
+-- patience: seconds without seeing the mark after which it counts as dead.
+local function fight(id, patience)
     if not id then return end
     bossmod(true)
     if AUTO_BOSSMOD then log("BossMod on") end
@@ -1207,7 +1226,7 @@ local function fight(id)
             -- a dead mark despawns, but one missing for a moment (a crowded fight, a failed
             -- read) isn't dead: only believe it after a second
             missingSince = missingSince or now()
-            if state == "dead" or now() - missingSince >= 1 then why = "mark dead" break end
+            if state == "dead" or now() - missingSince >= (patience or 1) then why = "mark dead" break end
         end
         if pendingFlag() and not nextFlag then
             nextFlag = true
@@ -1255,6 +1274,220 @@ local function steerTo(m, q)
     return nav.PathfindAndMoveTo(Vector3(x, y or m.y, z), fly) and { x = x, y = y or m.y, z = z } or nil
 end
 
+-- ----------------------- S ranks -----------------------
+-- People gather at an S rank and pull it together, so when to attack is the player's decision,
+-- never ours: wait next to it, and turn BossMod on only once the player has attacked. S ranks
+-- attack whoever comes within about 10y of their hitbox (which is up to 10y in radius), also
+-- when flying low, so keep away from it.
+-- (In a table because a Lua file can have 200 local variables, and this one is about there.)
+S.gap = 20                           -- yalms from the edge of its hitbox: safe, and in casting range
+S.gcdAction = 9                      -- any weaponskill or spell will do: they all share this cooldown
+S.patience = 15                      -- seconds: a crowd can hide it that long
+
+-- the radius of its hitbox
+function S.reach(e)
+    local ok, r = pcall(function() return e.HitboxRadius end)
+    return ok and type(r) == "number" and r or 10
+end
+
+-- Has the player attacked this one? Being in combat with it as the target isn't enough: people
+-- watch it while they wait, and somebody else's early pull gets everyone hit. So wait for the
+-- player to use a weaponskill or spell with it as the target: for the shared cooldown to start.
+-- One that's already running doesn't count (it may be BossMod's, from the last fight). A long
+-- cast hits a few seconds later, so being in combat may follow.
+-- Returns a function to call often: true once that has happened.
+function S.attackWatch(id)
+    local last, usedAt = nil, -1e9          -- last: the cooldown at the last look; false = not running
+    return function()
+        local ok, elapsed, onIt = pcall(function()
+            local a, t = Actions.GetActionInfo(S.gcdAction), Entity.Target
+            local e, total = a.RealRecastTimeElapsed, a.RealRecastTime
+            -- (it isn't known if the elapsed time goes back to 0 afterwards or stays at the full time)
+            return e > 0 and e < total and e, t ~= nil and t.EntityId == id
+        end)
+        if ok then
+            local started = elapsed and last ~= nil and (last == false or elapsed < last)
+            if started and onIt then usedAt = now() end
+            last = elapsed or false
+        end
+        return Svc.Condition[InCombat] and now() - usedAt < 5
+    end
+end
+
+-- Where to wait, coming from `q`: `gap` yalms from the S rank at `m`, on our side, each
+-- character at its own angle. Somewhere we can walk to it from, if possible.
+function S.waitingSpot(m, gap, q)
+    local my = groundUnder(m.x, m.y, m.z) or m.y
+    local own = SPREAD > 0 and (spreadSeed() * 2 - 1) * 45 or 0
+    local base, any = math.atan(q.Z - m.z, q.X - m.x), nil
+    for i = 0, 6 do                                       -- own angle, then 30, -30, 60, ... -90
+        local off = own + 30 * math.ceil(i / 2) * (i % 2 == 1 and 1 or -1)
+        if math.abs(off) <= 90 then                       -- never behind it: we'd fly over it
+            local dx, dz = math.cos(base + math.rad(off)), math.sin(base + math.rad(off))
+            local len, _, y = walkLine(m.x, my, m.z, dx, dz, gap + 1, gap)
+            local x, z = m.x + dx * gap, m.z + dz * gap
+            if len >= gap + 0.5 and y then return { x = x, y = y, z = z } end
+            y = groundY(x, z, my + gap, 2)                -- the height closest to its own (or far below it)
+            if y and (not any or math.abs(y - my) < math.abs(any.y - my)) then any = { x = x, y = y, z = z } end
+        end
+    end
+    return any
+end
+
+-- Wait near the S rank `mark` for the player to attack it. stop(m) is asked all the time and
+-- returns a reason to leave (m: where the S rank is), or nil. Returns "attacked", "dead" or that reason.
+function S.gather(mark, stop)
+    local id, name, mp = mark.EntityId, mark.Name, mark.Position       -- (`mark` can go stale at the next yield)
+    local m = { x = mp.X, y = mp.Y, z = mp.Z }
+    local gap = S.reach(mark) + S.gap
+    local playerAttacks = S.attackWatch(id)
+    -- Stop at once. vnavmesh can't cancel a route it's still planning and would fly it once it's ready.
+    local start = now()
+    while true do
+        nav.Stop()
+        if not nav.PathfindInProgress() or now() - start > 60 then break end
+        yield(POLL)
+    end
+    local why = stop(m)
+    if why then return why end
+    log(string.format("S rank %s: waiting near it, BossMod stays off until you attack it yourself", name))
+    local spot, tries, noted = nil, 0, false
+    local still, stillAt = myPos(), now()                 -- where we last moved, and when
+    local q = still
+    local d = dist(q.X, q.Z, m.x, m.z)
+    if Svc.Condition[Flying] or d > gap + 15 or (d < gap - 5 and not Svc.Condition[InCombat]) then
+        spot = S.waitingSpot(m, gap, q)
+        if not spot then log("no ground to wait on near it, staying here") end
+        if spot and not moveTo(spot.x, spot.y, spot.z, Svc.Condition[Mounted] and Player.CanFly) then spot = nil end
+    end
+    local missingSince = nil
+    while true do
+        yield(POLL)
+        why = stop(m)
+        if why then
+            if spot then nav.Stop() end
+            return why
+        end
+        local ok, state, x, z = pcall(function()
+            local e = entityById(id)
+            if not e then return "missing" end
+            if e.CurrentHp <= 0 then return "dead" end
+            local p = e.Position
+            return "alive", p.X, p.Z
+        end)
+        if ok and state == "dead" then log(name .. " is dead") return "dead" end
+        if ok and state == "alive" then
+            m.x, m.z, missingSince = x, z, nil
+        else                                              -- a crowd can hide it for a while
+            missingSince = missingSince or now()
+            if now() - missingSince > S.patience then log(name .. " is gone") return "dead" end
+        end
+        if playerAttacks() then
+            if spot then nav.Stop() end
+            return "attacked"
+        end
+        if Svc.Condition[InCombat] and not noted then
+            noted = true
+            log("in combat, but you haven't attacked it: BossMod stays off")
+        end
+        if spot then                                      -- on our way to the waiting spot
+            q = myPos()
+            if dist(q.X, q.Z, still.X, still.Z) > 1 or math.abs(q.Y - still.Y) > 1 or nav.PathfindInProgress() then
+                still, stillAt = q, now()
+            end
+            local stuck = now() - stillAt > STALL
+            if stuck or not nav.IsRunning() and not nav.PathfindInProgress() then
+                if stuck then nav.Stop() end
+                tries = tries + 1
+                if dist(q.X, q.Z, spot.x, spot.z) <= 10 or tries > 2
+                   or not moveTo(spot.x, spot.y, spot.z, Svc.Condition[Mounted] and Player.CanFly) then
+                    spot = nil                            -- from here on, moving is up to the player
+                    log(string.format("waiting %.0fy from %s", dist(q.X, q.Z, m.x, m.z), name))
+                end
+                still, stillAt = myPos(), now()
+            end
+        end
+    end
+end
+
+-- Is this S rank (`fromFlag` yalms from the flag) what the flag is for? One further from it
+-- may just have loaded in first: decide once we're near enough to see what's at the flag, or
+-- before we'd come too close to the S rank.
+function S.isFlagged(e, fromFlag)
+    local q = myPos()
+    return fromFlag <= 30 or dist(q.X, q.Z, target.x, target.z) <= VISIBLE_RANGE
+        or e.DistanceTo <= S.reach(e) + S.gap + 15
+end
+
+-- While we wait at an S rank (at S.at): is this flag another one for it, e.g. from where somebody
+-- stands? It is if it's close by and no other mark is nearer to it.
+function S.ownFlag(f)
+    if f.zone ~= target.zone then return false end
+    if S.asked and now() - S.askedAt < 0.5 and near(f, S.asked, 0.1) then return S.answer end
+    local ok, own = pcall(function()
+        local d = dist(f.x, f.z, S.at.x, S.at.z)
+        if d >= TARGET_RADIUS then return false end
+        for idx = 0, Svc.Objects.Length - 1 do
+            local e = Entity[idx]
+            if markNear(e, f.x, f.z, d) and not S.is(e) then return false end
+        end
+        return true
+    end)
+    S.asked, S.askedAt, S.answer = f, now(), ok and own == true
+    return S.answer
+end
+
+-- This leg's mark is an S rank, `fromFlag` yalms from the flag. True if that settles the leg;
+-- false if the flag turned out to be for another mark. What makes us leave while we wait:
+--  * a new flag on this map while nobody has touched the S rank: the train moves on. Once it's
+--    being fought, the conductor is announcing what comes after it. And for a flag in another
+--    zone we have to wait for the teleport anyway, that can just as well be here.
+--  * the one we follow leaves. If the flag may not have been for the S rank: if they aren't here.
+function S.leg(mark, fromFlag)
+    local id, lastLook = mark.EntityId, now()
+    local came, leaderHere = false, now()                 -- was the leader here; and when last (or nobody to follow)
+    local mp = mark.Position
+    leg.atS, S.at = true, { x = mp.X, z = mp.Z }
+    local why = S.gather(mark, function(m)
+        S.at = m
+        if legInterrupted() then return "interrupted" end
+        local f = pendingFlag()
+        if now() - lastLook > 0.5 then
+            lastLook = now()
+            local ok, best = pcall(findMark)
+            if ok and best and best.EntityId ~= id and not S.is(best) then return "other" end
+            if f and f.zone == target.zone then
+                local okHp, untouched = pcall(function() local e = entityById(id) return e.CurrentHp >= e.MaxHp end)
+                if okHp and untouched then return "flag" end
+            end
+            if f and not leg.noted then
+                leg.noted = true
+                log(string.format("next flag announced (zone %d), staying at the S rank for now", f.zone))
+            end
+            local away = S.leaderAway(m)
+            if not away or away <= S.near + 15 then
+                came, leaderHere = came or away ~= nil, now()
+            elseif (came or fromFlag > 30) and now() - leaderHere > 3 then return "leader" end
+        end
+        return nil
+    end)
+    leg.atS = false
+    if leg.ownFlag and (why == "attacked" or why == "dead") then remember(leg.ownFlag, false) end
+    if why == "attacked" then
+        fight(id, S.patience)
+    elseif why == "dead" then
+        leg.killed = true
+        forgetOtherMarks(id)
+    elseif why == "leader" then
+        leg.killed, leg.notFound = true, true
+        S.followOn()
+    elseif why == "flag" or why == "interrupted" then
+        leg.leftS = true
+        if why == "flag" then log("new flag, leaving the S rank") end
+    end
+    return why ~= "other"
+end
+
 local function finish(flightStart, d0, here)
     local arrivedAt = here and now() or nil              -- here: already where we need to be
     local l = leg.land
@@ -1278,9 +1511,14 @@ local function finish(flightStart, d0, here)
         if i % 2 == 0 then
             local okM, m, ff = pcall(findMark)
             if okM and m then
-                mark, fromFlag, lastSeen = m, ff, now()
-                local mp = m.Position
-                markAt = { x = mp.X, y = mp.Y, z = mp.Z }
+                lastSeen = now()
+                if not S.is(m) then
+                    local mp = m.Position
+                    mark, fromFlag, markAt = m, ff, { x = mp.X, y = mp.Y, z = mp.Z }
+                elseif S.isFlagged(m, ff) then
+                    if S.leg(m, ff) then return end
+                    q, still, flightStart = myPos(), nil, nil        -- going on to the mark at the flag
+                end
             end
             targetStep(arrivedAt ~= nil, mark, fromFlag)
 
@@ -1603,7 +1841,11 @@ local function closeFlag(p, d, fresh)
     local mark = nil
     for i = 1, (fresh or leg.fresh) and math.max(30, TARGET_WAIT * 10) or 15 do
         if superseded() or legInterrupted() then return true end
-        local okM, m = pcall(findMark)
+        local okM, m, ff = pcall(findMark)
+        if okM and m and S.is(m) then
+            if S.leg(m, ff) then return true end
+            p, okM, m = myPos(), pcall(findMark)
+        end
         if okM and m then mark = m break end
         if queued and i > 20 then break end                     -- somewhere better to be
         yield(POLL)
@@ -2073,8 +2315,13 @@ local function handle()
             if superseded() or legInterrupted() then return end
             n3 = n3 + 1
             if n3 % 5 == 0 then                              -- in combat with the mark itself?
-                local okM, m = pcall(findMark)
-                if okM and m and m.DistanceTo <= TARGET_CONFIRM * 2 then
+                local okM, m, ff = pcall(findMark)
+                if okM and m and S.is(m) then
+                    if S.isFlagged(m, ff) then
+                        if S.leg(m, ff) then return end
+                        goTarget(false)
+                    end
+                elseif okM and m and m.DistanceTo <= TARGET_CONFIRM * 2 then
                     log("the mark is right here, engaging")
                     finish(nil, 0)
                     return
@@ -2162,6 +2409,7 @@ local SAVED_MAX     = 600    -- seconds: the saved "followed last" name is only 
 local SYNC_TRIES    = 5      -- /lsync attempts per fight
 local LAND_SECONDS  = 12     -- time to land beside a leader on the ground before settling for the air
 local TP_FOLLOW_MIN = 300    -- only consider teleporting when the leader is further than this
+S.near = 45                  -- a leader who stops this close to an S rank is waiting for it (until this + 15)
 local currentLeader = nil    -- who this run follows (kept across hunts)
 
 local function isPlayer(e)
@@ -2192,6 +2440,26 @@ local function leaderInfo(name)
     end)
     if okP and info and not (info.x == 0 and info.y == 0 and info.z == 0) then return info end
     return nil
+end
+
+-- For S.leg(): how far the one we follow (or would follow) is from `m`. nil if there's nobody, or
+-- they're in another zone (died, teleported): we couldn't follow them there anyway.
+-- noteLeader: the focus target is only known while they're nearby, so remember who it was.
+function S.noteLeader()
+    local ok, fo = pcall(function() return Entity.FocusTarget end)
+    if ok and isPlayer(fo) and fo.Name ~= myName() then S.leader = fo.Name end
+end
+function S.leaderAway(m)
+    if not FOLLOW then return nil end
+    S.noteLeader()
+    local name = S.leader or currentLeader
+    local L = name and leaderInfo(name)
+    if not L then return nil end
+    return L.zone == Svc.ClientState.TerritoryType and dist(L.x, L.z, m.x, m.z) or nil
+end
+function S.followOn()
+    currentLeader = S.leader or currentLeader
+    log(tostring(currentLeader) .. " isn't at the S rank, following them")
 end
 
 -- "name<TAB>time": who we followed, and when (refreshed while following)
@@ -2240,6 +2508,7 @@ local function followLeader(allowSaved)
     local holding = false                -- we're with the leader and stopped
     local lastTpCheck, lastTp = -1e9, -1e9
     local landSince = nil
+    local sLookedAt, joinedS = -1e9, nil                   -- S ranks: last look for one, and the one the player attacked
     local reachAt, reach = -1e9, true    -- can we walk straight to them? (checked twice a second)
     local function say(key, msg) if lastNote ~= key then lastNote = key; log(msg) end end
 
@@ -2269,6 +2538,43 @@ local function followLeader(allowSaved)
             going = follow(raw, p0.fly)
         end
         if going then dest, destFly = p0.dest, p0.fly end
+    end
+
+    -- a living S rank near (x, z), other than the one the player attacked
+    local function sRankNear(x, z)
+        local best, bestD = nil, S.near
+        for idx = 0, Svc.Objects.Length - 1 do
+            local e = Entity[idx]
+            local dd = markNear(e, x, z, bestD)
+            if dd and S.is(e) and e.EntityId ~= joinedS then best, bestD = e, dd end
+        end
+        return best
+    end
+
+    -- An S rank that rules out fighting: BossMod could attack it. It's near one of us, or the
+    -- leader's target, or our own.
+    local function sInTheWay(L, q, sameZone)
+        local function s(e) return e and S.is(e) and e.CurrentHp > 0 and e.EntityId ~= joinedS and e or nil end
+        return s(sameZone and L.obj and L.obj.Target) or s(Entity.Target) or sRankNear(q.X, q.Z)
+            or sameZone and sRankNear(L.x, L.z) or nil
+    end
+
+    -- Wait at the S rank as long as the leader does. (The leader attacking it isn't our cue either.)
+    local function waitAtS(mark)
+        local why, id = nil, mark.EntityId
+        plan, dest, holding, lastNote = nil, nil, false, nil
+        why = S.gather(mark, function(m)
+            local f = getFlag()
+            if f and not isSettled(f) then return "flag" end
+            if Svc.Condition[BetweenAreas] or not Player.Available or Entity.Player == nil then return "loading" end
+            if now() - lastSave > 10 then lastSave = now(); saveLeader(name) end
+            local ok, fo2 = pcall(function() return Entity.FocusTarget end)
+            if ok and isPlayer(fo2) and fo2.Name ~= name and fo2.Name ~= myself then return "leader" end
+            local L = leaderInfo(name)
+            if not L or L.zone ~= Svc.ClientState.TerritoryType or dist(L.x, L.z, m.x, m.z) > S.near + 15 then return "leader" end
+            return nil
+        end)
+        joinedS, trail = why == "attacked" and id or nil, {}
     end
 
     local function onGround(L)
@@ -2314,6 +2620,25 @@ local function followLeader(allowSaved)
             leaderSpeed = dist(trail[1].x, trail[1].z, L.x, L.z) / (t - trail[1].t)
         end
 
+        -- an S rank where the leader stopped: they're gathering
+        if not fighting and sameZone and #trail > 0 and t - trail[1].t > 0.5 and leaderSpeed < 2 and t - sLookedAt >= 0.5 then
+            sLookedAt = t
+            local okS, s = pcall(sRankNear, L.x, L.z)
+            if okS and s then waitAtS(s) return end
+        end
+        -- one shows up in the middle of another fight, or the leader turns to one: stop fighting
+        if fighting and t - sLookedAt >= 0.5 then
+            sLookedAt = t
+            local okS, s = pcall(sInTheWay, L, q, sameZone)
+            if okS and s then
+                local sName = s.Name
+                fighting = false
+                bossmod(false)
+                log(string.format("S rank %s is here: BossMod off until you attack it yourself", sName))
+                return
+            end
+        end
+
         -- fight alongside the leader: when we're in combat, or they're fighting near us
         -- (on the ground, or right next to them if we're still in the air)
         local leaderFighting = false
@@ -2329,8 +2654,14 @@ local function followLeader(allowSaved)
         end
         landSince = landing and (landSince or t) or nil
         if landing and t - landSince > LAND_SECONDS then landing = false end    -- can't: settle for where we are
-        if not landing and (Svc.Condition[InCombat]
-           or (leaderFighting and ((d < ENGAGE_RANGE and not flying) or d3 <= FOLLOW_DIST * 2))) then
+        local join = not landing and (Svc.Condition[InCombat]
+            or (leaderFighting and ((d < ENGAGE_RANGE and not flying) or d3 <= FOLLOW_DIST * 2)))
+        if join and not fighting then
+            -- never next to an S rank: getting hit by it isn't the player's decision to attack
+            local okS, s = pcall(sInTheWay, L, q, sameZone)
+            join = okS and not s
+        end
+        if join then
             calmSince = nil
             if not fighting then
                 fighting, syncTries, holding = true, 0, false
@@ -2354,7 +2685,7 @@ local function followLeader(allowSaved)
                 -- attack what the leader attacks (unless we already have a live hostile target)
                 pcall(function()
                     local lt, cur = L.obj.Target, Entity.Target
-                    if lt and lt.IsHostile and lt.CurrentHp > 0
+                    if lt and lt.IsHostile and lt.CurrentHp > 0 and (lt.EntityId == joinedS or not S.is(lt))
                        and (cur == nil or cur.CurrentHp <= 0 or not cur.IsHostile) then
                         lt:SetAsTarget()
                     end
@@ -2371,7 +2702,7 @@ local function followLeader(allowSaved)
         if fighting then
             calmSince = calmSince or now()
             if now() - calmSince < CALM_SECONDS then return end    -- between pulls
-            fighting = false
+            fighting, joinedS = false, nil
             bossmod(false)
             log("fight over" .. (AUTO_BOSSMOD and ", BossMod off" or ""))
         end
@@ -2476,6 +2807,7 @@ while true do
         fightPos, trackId, trackIdx, trackD = nil, nil, nil, nil
         leg = { startZone = Svc.ClientState.TerritoryType, noted = false, killed = false, interrupted = false }
         touch(true)
+        S.noteLeader()
         handle()
         local f = pendingFlag()
         if not f and leg.interrupted and not leg.killed then
@@ -2487,7 +2819,8 @@ while true do
             end
             if not f then break end
             log(string.format("next flag: zone %d (%.0f, %.0f)", f.zone, f.x, f.z))
-            if leg.reached then settle(legFlags()) end       -- a flag we never got to can still come back
+            -- a flag we never got to can still come back, and so can that of an S rank we left alive
+            if leg.reached and not leg.leftS then settle(legFlags()) end
             target, seen, queued = f, {}, nil
         end
     end

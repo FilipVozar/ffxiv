@@ -7,8 +7,9 @@ run ends. It doesn't check that the macro does the right thing: that's pytest an
     python3 tests/fuzz.py -n 20000 --seed 7    more runs, other seeds
     python3 tests/fuzz.py --macro b4c1987      another version
     python3 tests/fuzz.py --cliffs             marks close by among cliffs and rocks, often on foot
+    python3 tests/fuzz.py --srank              every mark is an S rank: BossMod must never start on its own next to one
     python3 tests/fuzz.py --mtr                with MappingTheRealm instead of vnavmesh (also with --cliffs)
-    python3 tests/fuzz.py --show 1279          print one run (add --cliffs if it was one of those)
+    python3 tests/fuzz.py --show 1279          print one run (add --cliffs or --srank if it was one of those)
 """
 import argparse
 import collections
@@ -96,6 +97,40 @@ def scenario(r):
                 flight3d=r.random() < .6, saved=r.random() < .5)
 
 
+# Every hunt mark is an S rank, some mobs are ordinary ones, and sometimes the player attacks one. Errors:
+# BossMod coming on (or staying on) within 40 y of living S ranks they haven't attacked, or with one as the target.
+S_RANKS = """
+    local add, attacked = addMob, {}
+    local n, fought, swappedAt = 0, nil, nil
+    addMob = function(slot, ...) add(slot, ...); n = n + 1; mobs[slot].HuntRank = n % 3 == 0 and 0 or 3 end
+    playerAttacks = function(slot) local m = mobs[slot] if m then attack(m); attacked[m.EntityId], fought, swappedAt = clock, m, nil; combatUntil = clock + 20 end end
+    local ot, since = tick, nil
+    tick = function() ot()
+        local near, ours = false, false
+        for _, m in pairs(mobs) do if m.HuntRank == 3 and m.zone == zone and not loading and not playerGone then
+            if m.CurrentHp > 0 and (m.DistanceTo < 40 or curTarget == m) then near = true end
+            ours = ours or attacked[m.EntityId] ~= nil
+        end end
+        -- (the events can swap an attacked one for another without it dying; the macro can't know, the game doesn't do that)
+        if fought and fought.CurrentHp > 0 then
+            local there = false
+            for _, m in pairs(mobs) do there = there or m == fought end
+            if there then swappedAt = nil else swappedAt = swappedAt or clock; ours = ours or clock - swappedAt < 40 end
+        end
+        since = bossOn and near and not ours and not (readFail and clock < readFail + 2) and (since or clock) or nil
+        if since and clock - since > 1.5 then log[#log + 1] = "ERROR: : fighting next to an S rank by itself"; since = clock + 1e9 end
+    end"""
+
+
+def s_scenario(r):
+    s = scenario(r)
+    more = "\n".join(f"at({r.uniform(5, s['seconds'] * .8):.2f}, function() playerAttacks({r.randrange(10)}) end)" for _ in range(r.randint(0, 4)))
+    # stop the leader now and then: that's when we'd gather
+    more += "".join(f"\nat({r.uniform(5, 60):.2f}, function() for _, m in pairs(mobs) do leader.x = m.Position.X + {r.randint(-50, 50)} end; leader.loaded = true; leader.zone = nil end)"
+                    for _ in range(r.randint(0, 2)))
+    return {**s, "events": S_RANKS + "\n" + s["events"] + "\n" + more}
+
+
 CLIFFS = """
     local levels = {}
     function levelAt(x, z)
@@ -147,8 +182,9 @@ def cliff_scenario(r):
     return dict(cfg=cfg, seconds=300 if os.environ.get("HUNTFLAG_NAV") == "mtr" else 150, world=simlib.SIM["onfoot"], events="\n".join(lua), leader=None, flight3d=False, saved=False)
 
 
-def run(seed, macro, cliffs=False):
-    s = (cliff_scenario if cliffs else scenario)(random.Random(seed))
+def run(seed, macro, kind=None):
+    cliffs = kind == "cliffs"
+    s = {None: scenario, "cliffs": cliff_scenario, "srank": s_scenario}[kind](random.Random(seed))
     d = tempfile.mkdtemp(prefix="huntflag_")
     try:
         if s["saved"]:
@@ -184,7 +220,7 @@ def job(args):
     seed, problems, res = run(*args)
     return seed, problems, {k: res.count(w) for k, w in dict(kills="(mark dead)", hunts="hunting it", follows="following " + simlib.LEADER_NAME,
                                                             routes="planned route ready", teleports="teleport took", stuck="not getting any closer",
-                                                            landed_wrong="landed where", close_but_unreachable="not a straight walk").items()}
+                                                            landed_wrong="landed where", close_but_unreachable="not a straight walk", s_ranks="S rank", s_fights="BossMod on").items()}
 
 
 def main():
@@ -192,6 +228,7 @@ def main():
     a.add_argument("-n", type=int, default=5000)
     a.add_argument("--seed", type=int, default=0, help="first seed")
     a.add_argument("--cliffs", action="store_true", help="marks close by among cliffs and rocks")
+    a.add_argument("--srank", action="store_true", help="every mark is an S rank")
     a.add_argument("--mtr", action="store_true", help="MappingTheRealm instead of vnavmesh")
     a.add_argument("--macro", help="file or git revision")
     a.add_argument("--show", type=int, metavar="SEED")
@@ -199,13 +236,14 @@ def main():
     if a.mtr:
         os.environ["HUNTFLAG_NAV"] = "mtr"
     macro = simlib.load_macro(a.macro)
+    kind = "cliffs" if a.cliffs else "srank" if a.srank else None
     if a.show is not None:
-        _, problems, res = run(a.show, macro, a.cliffs)
+        _, problems, res = run(a.show, macro, kind)
         print(res.text, "\nproblems:", problems or "none")
         return
     seen, found, first = collections.Counter(), collections.Counter(), {}
     with mp.Pool() as pool:
-        for seed, problems, counts in pool.imap(job, ((s, macro, a.cliffs) for s in range(a.seed, a.seed + a.n)), chunksize=25):
+        for seed, problems, counts in pool.imap(job, ((s, macro, kind) for s in range(a.seed, a.seed + a.n)), chunksize=25):
             seen.update(counts)
             for p in problems:
                 found[p] += 1

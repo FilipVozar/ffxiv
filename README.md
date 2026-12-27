@@ -12,11 +12,12 @@ FINAL FANTASY XIV tools and macros.
 4. **Flies.** Within 800 yalms, vnavmesh plans the whole route. Further away, the macro starts immediately on a terrain-following straight line while vnavmesh plans the real route in the background. It switches onto that route when it is close by, at the first wall, or at the end of the straight line.
 5. **Heads for the mark itself, then targets it.** Once the A rank has loaded in, it re-paths to the mob's exact position (conductors' flags can be a bit off, and mobs wander). It only picks a live, hostile hunt mark of the chosen rank near the flag, and keeps re-targeting until the target sticks.
 6. **Turns BossMod on for the fight and off when the mark dies.** It also turns BossMod off at the start of every leg, so it never fights trash while travelling.
+   - **S ranks are yours to pull.** People gather at an S rank and attack together, so the macro only flies there and waits about 20 yalms from it, out of its sight. It doesn't target it either. BossMod comes on once you've used a weaponskill or spell with it as your target (a heal counts too), not when somebody else pulls it or you get hit. If a new flag is posted on this map before anyone has touched the S rank, the macro goes there. After that it stays until the S rank is dead.
 7. **Learns your real teleport time and flying speed**, so the route choice in step 3 improves with use.
 
 **Follow mode (e.g. FATEs).** Run it with no new flag and a party member as your focus target (`/focustarget`), and it follows them around the zone instead:
 - **Travel:** it flies or runs to them and stops near them. When they've stopped far away, it teleports to a closer aetheryte if that's faster, as for hunts. Mounting and dismounting are left to a plugin such as GiddyUp.
-- **Fighting:** when they fight, it joins in. It turns BossMod on, attacks what they attack, and level syncs in a FATE that's below your level. BossMod goes off again once the fighting stops.
+- **Fighting:** when they fight, it joins in. It turns BossMod on, attacks what they attack, and level syncs in a FATE that's below your level. BossMod goes off again once the fighting stops. At an S rank it waits for you to attack, even if they already have. If one shows up during another fight, BossMod goes off.
 - **Far away:** a party member who's too far to be loaded is tracked through the party list. It also remembers who you followed last, for when they're out of range at the start.
 - **Hunts take priority:** a new hunt flag takes over, and after the hunt it follows again. Stop it with `/snd stop "HuntFlag"`.
 
@@ -63,7 +64,7 @@ SND checks GitHub for a newer commit of the file when it loads (game start or pl
 | Route choice | FlySpeedEstimate / TeleportSeconds / RideSpeedEstimate | 13 / 12 / 9 | Starting estimates, used until learned |
 | Route choice | TeleportMarginSeconds | 5 s | Only teleport if it's at least this much faster than flying directly |
 | Route choice | AetheryteBlacklist | The Macarenses Angle; Bestways Burrow | Aetherytes never to teleport to (`;`-separated), e.g. ones inside a city |
-| Targeting | AutoTarget / TargetRank | on / A | Which hunt mark to target (A, S, B, Any) |
+| Targeting | AutoTarget / TargetRank | on / A | Which hunt mark to target (A, S, B, Any). S ranks are never attacked automatically, whatever you choose |
 | Targeting | TargetRadius / TargetConfirm / TargetWait | 60 y / 45 y / 5 s | How close to the flag the mark must be, when the target counts as stuck, how long to keep trying after landing |
 | Targeting | SteerToMark / SteerDistance | on / 10 y | Head for the mark's exact position once it has loaded in; re-path when it's this far from where you're heading |
 | BossMod | AutoBossMod / BossModOn / BossModOff | on / VBM AI + VBM Default | Commands, separated by `;` |

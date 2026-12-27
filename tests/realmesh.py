@@ -175,9 +175,10 @@ def straight_walk(height, a, b):
     return bool(np.all(np.abs(np.diff(y)) <= max(.5, 1.7 * d / n) + 1e-6))
 
 
-def fly_in(so, kind, seed, macro=None, start=250, nav_plugin=None):
+def fly_in(so, kind, seed, macro=None, start=250, nav_plugin=None, s_rank=False):
     """One run of the whole macro (default: the one pytest tests). Returns the simlib result, and
-    whether we can walk to the mark from where it left us."""
+    whether we can walk to the mark from where it left us. s_rank: the mark is an S rank, which
+    we only wait at (see run.g.closestToS)."""
     height, a = terrain(kind, seed)
     r = random.Random(seed)
     direction = a + r.uniform(-1, 1)
@@ -199,7 +200,7 @@ def fly_in(so, kind, seed, macro=None, start=250, nav_plugin=None):
             routes = 0
             IPC.vnavmesh.PathfindAndMoveTo = function(v) routes = routes + 1; wps = {{ v }}; moving = true return true end
             Flag.XFloat = {MX + r.uniform(-4, 4)}; Flag.YFloat = {MZ + r.uniform(-4, 4)}
-            addMob(1, "Mark1", 11, 100, {MX}, 100); mobs[1].Position = Vector3({MX}, {level(MX, MZ)}, {MZ})
+            {'addS(1, "Mark1", 11, ' + str(MX) + ', 9)' if s_rank else f'addMob(1, "Mark1", 11, 100, {MX}, 100)'}; mobs[1].Position = Vector3({MX}, {level(MX, MZ)}, {MZ})
             at(60, function() mobs[1].CurrentHp = 0 end)""")
     try:
         run = simlib.play(world=world, until=400, macro=macro, nav=nav_plugin)

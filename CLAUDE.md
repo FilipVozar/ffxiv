@@ -14,6 +14,7 @@ python3 -m pytest -q tests                    # ~170 scenarios, 1-2 minutes with
 python3 tests/train.py HEAD                   # whole hunt trains: % of called marks fought, HEAD vs working copy
 python3 tests/fuzz.py                         # random runs: no crash, no hang, BossMod and vnav off at the end
 python3 tests/fuzz.py --cliffs                # the same for marks close by among cliffs and rocks, often on foot
+python3 tests/fuzz.py --srank                 # the same with S ranks: BossMod must never come on before the player attacks
 python3 tests/compare.py HEAD                 # exactly which scenarios behave differently from HEAD
 python3 tests/realmesh.py HEAD                # landing next to cliffs, rocks and on hills, on a real navmesh
 HUNTFLAG_MACRO=b4c1987 python3 -m pytest -q tests     # run the tests against any older version
@@ -53,6 +54,7 @@ One file, top to bottom: metadata and settings; helpers (`myPos`, route reading 
 - **`flyLong()`:** starts at once on a terrain-following straight line while vnav plans the whole route in the background, then joins that route if it's near, when stuck, or at `NavRange`.
 - **`finish()`:** targeting, steering to the mark's real position, arrival, then `fight()`.
 - **Is this flag new?** `owns(f)`: it's (a re-announcement of) the current target, remembered in `seen`. `isSettled(f)`: already dealt with, in `settled`. Otherwise it goes to `queued`. `legFlags()` is what a finished leg leaves behind; `STATE_FILE` carries it to the next run.
+- **S ranks:** `S.gather()` waits next to one (from `S.leg()` in a hunt, `waitAtS()` in follow mode) until `S.attackWatch()` sees the player's attack. All of it is in the table `S`, because the file is close to Lua's limit of 200 local variables. New top-level code needs a table too.
 - **Leaving a leg:** after every wait, check `superseded()` (a new flag that should interrupt) and `legInterrupted()` (zone change, loading screen).
 - **`OnStop()`** is called by SND when a run ends for any reason.
 
@@ -101,12 +103,16 @@ Checked in the source of [SND](https://github.com/Jaksuhn/SomethingNeedDoing) (`
 - A new flag doesn't interrupt the current mark: conductors announce the next train early.
 - After a kill only exact re-posts (5 y) are ignored; before it, anything within `DuplicateLeeway` (100 y). The zone's other A rank can be close by.
 - Only the last leg's flags stay settled (plus what's on the map). Remembering more skipped new marks at the same spawn point.
-- With both A ranks near the flag, the one closest to it wins, even if the other loaded in first.
+- With both A ranks near the flag, the one closest to it wins, even if the other loaded in first. An S rank only beats an A rank when it's right at the flag (`S.atFlag`).
+- **Starting the fight with an S rank is always the player's decision** (Filip), also when the leader or anyone else has attacked it. A new flag on this map while it's untouched means the train moves on; once somebody fights it, it's the usual early announcement.
 - A landing spot must be a straight walk from the mark (`walkable`, `walkLine`), because BossMod walks straight and needs line of sight. Comparing heights isn't enough: that's how we landed under small cliffs.
 - Cross-zone travel and mounting in follow mode belong to other plugins.
 
 ## Known limits and open ideas
 
+- S ranks: the distances (`S.gap`) come from [boss measurements](https://github.com/PunishedPineapple/Distance/wiki/Enemy-Aggro-Distances) and from hitbox sizes in BossMod's modules, not from S ranks themselves. One that isn't loaded yet (a big crowd can hide it) can't be avoided: we'd fly on to the flag until it shows up.
+- Seeing the player's own attack relies on the global cooldown (action 9, all jobs share cooldown group 58). Not tried in game yet. If the values aren't what's expected, BossMod stays off at S ranks. A heal with the S rank as the target counts as an attack; an area attack without a target doesn't.
+- Within 45 y of a living S rank, follow mode never turns BossMod on for anything else, e.g. a FATE right there.
 - A new mark within 5 y of one killed in the last `DuplicateMemory` seconds is taken for a re-post, e.g. in the next instance of a zone. The macro can't tell instances apart.
 - A far-away flag with no mark ("next train starts here") still makes you fly there. Accepted for now.
 - During the fight BossMod positions the character. If the mark is pulled up or down a cliff then, the macro doesn't help.

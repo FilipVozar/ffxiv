@@ -2,6 +2,16 @@
 
 ## HuntFlag
 
+### 1.16.0
+- **S ranks are never attacked automatically.** People gather at an S rank and pull it together, so when to attack is your decision now.
+  - The macro flies there and stops about 20 y from the edge of its hitbox. Before, it didn't know it was at an S rank and landed 6-10 y from the flag. S ranks attack whoever comes that close, so landing could already start the fight.
+  - It doesn't target the S rank, and BossMod stays off until you use a weaponskill or spell with it as your target. Then BossMod takes over until it's dead. Getting hit after somebody else's early pull doesn't count, even with the S rank as your target.
+  - A new flag on the same map while nobody has touched the S rank yet: the train moves on, and so does the macro. Once the fight is on, it stays until the S rank is dead. The S rank's own flag counts again if it's re-posted.
+  - The same in follow mode. Before, BossMod came on as soon as the person you follow attacked it. If an S rank shows up during a FATE or another fight, BossMod goes off until you attack it.
+  - If the person you follow leaves the S rank, the macro goes with them.
+  - It applies whatever `TargetRank` is set to, and to SS ranks too.
+  - A flag for an A rank close to an S rank still means the A rank. With both alive, the S rank only counts if it's within 15 y of the flag.
+
 ### 1.15.1
 - **MappingTheRealm works right after you disable vnavmesh.** If vnavmesh is disabled while the game is running, MTR doesn't notice and never starts answering in its place, so the macro gave up after 10 seconds. It now tells MTR to answer, with `/mtr vnavipc on`. Only when nothing answers, and never while vnavmesh is running.
 
