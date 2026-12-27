@@ -46,6 +46,44 @@ def test_plugin_still_loading_at_the_start():
     play(mark() + GONE.format(0, 4)).ok(KILL, never=["needs vnavmesh"])
 
 
+def test_vnavmesh_disabled_while_the_game_runs():
+    """MTR doesn't notice, so it has to be told to answer (Dalamud reports the unload before it saves "disabled",
+    and MTR only looks at that moment). From Filip's log: it gave up after 10 s, and the teleport came to nothing."""
+    r = play("bridgeOff = true\n" + mark(), nav="mtr").ok("/mtr vnavipc on", KILL, never=["needs vnavmesh"])
+    assert r.time_of("BossMod on") < 12
+    assert r.g.mtrCommands == 1
+
+
+def test_mtr_refuses_to_take_over_at_first():
+    r = play("bridgeOff = true; bridgeRefuses = 2\n" + mark(), nav="mtr").ok(KILL)
+    assert r.g.mtrCommands == 3
+
+
+def test_vnavmesh_still_loading_is_not_disturbed():
+    """While it loads, SND says it isn't there, so MTR gets the command. That must not cost any time."""
+    r = play(mark() + "IPC.IsInstalled = function() return clock >= 4 end\n" + GONE.format(0, 4), nav="vnavmesh").ok(KILL)
+    assert r.time_of("BossMod on") < 13
+
+
+def test_flag_in_another_zone_with_mtr_not_answering():
+    r = play("bridgeOff = true; loading = false; Flag.TerritoryId = 9\n" + mark(300, 100) + """
+        at(12, function() loading = true end)
+        at(17, function() loading = false; Svc.ClientState.TerritoryType = 9; Player.Zone = 9 end)""", nav="mtr").ok(KILL)
+    assert r.time_of("BossMod on") > 17
+
+
+def test_mtr_stops_answering_between_two_marks():
+    r = play(mark(300, 40) + """at(41, function() bridgeOff = true end)
+        at(40.5, function() Flag.XFloat = -300; addMob(2, "Mark2", 12, 100, -300, 100) end)
+        at(90, function() mobs[2].CurrentHp = 0 end)""", nav="mtr", until=120)
+    assert r.count(KILL) == 2
+
+
+def test_mtr_is_left_alone_when_all_is_well():
+    assert play(mark(), nav="mtr").ok(KILL).g.mtrCommands == 0
+    play(mark(), nav="vnavmesh").ok(KILL, never=["/mtr"])
+
+
 @pytest.mark.parametrize("distance", [300, 1500])
 @pytest.mark.parametrize("at", [1, 5, 8])
 def test_plugin_updated_on_the_way(distance, at):

@@ -5,6 +5,9 @@
 --   changedAt   {x, z}: something animated moved here since the map was made. A lookup whose search
 --               box touches it finds nothing (GroundRoutes.Floor and NearestPoint, "blocked")
 --   groundAt    its ground map is ready from this time on; before that no lookup finds anything
+--   bridgeOff   true: it doesn't answer vnavmesh's calls. That's how it is after vnavmesh was disabled
+--               while the game runs, until someone types /mtr vnavipc on
+--   bridgeRefuses   how many of those commands it refuses first (vnavmesh is still unloading)
 mtrRefuse, groundAt = mtrRefuse or -1, groundAt or -1
 IPC.IsInstalled = function() return false end                            -- vnavmesh has to be disabled
 do
@@ -75,5 +78,18 @@ do
             if not place then place = { x = px, y = py, z = pz, n = 0 }; tries[#tries + 1] = place end
             if place.n < 3 then place.n = place.n + 1; replanAt, replanning = clock + 0.3, true end
         end
+    end
+end
+
+mtrCommands = 0
+do
+    local answering, oldYield = IPC.vnavmesh, yield
+    IPC.vnavmesh = setmetatable({}, { __index = function(_, k)
+        return function(...) if bridgeOff then return callFails(...) end return answering[k](...) end
+    end })
+    yield = function(c)
+        if c:find("^/mtr ") then mtrCommands = mtrCommands + 1 end
+        if c == "/mtr vnavipc on" and mtrCommands > (bridgeRefuses or 0) then bridgeOff = false end
+        return oldYield(c)
     end
 end

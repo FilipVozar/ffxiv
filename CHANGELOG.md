@@ -2,6 +2,9 @@
 
 ## HuntFlag
 
+### 1.15.1
+- **MappingTheRealm works right after you disable vnavmesh.** If vnavmesh is disabled while the game is running, MTR doesn't notice and never starts answering in its place, so the macro gave up after 10 seconds. It now tells MTR to answer, with `/mtr vnavipc on`. Only when nothing answers, and never while vnavmesh is running.
+
 ### 1.15.0
 - **Works with vnavmesh or MappingTheRealm (MTR).** MTR is a successor to vnavmesh that answers vnavmesh's calls while vnavmesh is disabled. SND refused to start the macro then, because vnavmesh was listed as a required plugin. Now the macro checks for itself that one of the two is there, and says so if not. With vnavmesh hardly anything changes. The first line of the log says which one is used.
   - **First visit to a zone:** MTR builds a ground map first. The macro waits for it (up to 2 minutes), because until then it can't tell how high the flag is or where to land.

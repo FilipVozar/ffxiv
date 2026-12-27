@@ -1,7 +1,7 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.15.0
+version: 1.15.1
 description: >-
   Hunt-train flag mover for A-rank trains (and, with no flag, follows your focus target, e.g. for FATEs). Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
@@ -355,7 +355,7 @@ local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local ROUTE_CAP     = 300    -- route estimate: ignore surfaces more than this above the higher end
 local PROFILE_CAP   = 600    -- straight-line flights: same, more generous (mountain ranges)
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.15.0"
+local VERSION       = "1.15.1"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"
@@ -444,6 +444,24 @@ local function log(msg)
         yield("/echo [Hunt] navigation call failed, " .. e:gsub("%s+", " "):sub(1, 200))
     end
     yield("/echo [Hunt] " .. msg)
+end
+
+-- Does a navigation plugin answer at all? (see guard)
+local function answers()
+    return isBool(select(2, pcall(function() return IPC.vnavmesh.IsReady() end)))
+end
+
+-- Call this when nothing seems to answer. MTR doesn't take over when vnavmesh gets disabled while the
+-- game runs: Dalamud reports the unload before it saves "disabled", and MTR only looks at that moment.
+-- This command makes it look again. (If vnavmesh is enabled and just loading, MTR refuses.)
+local wokenAt, wakes = -10, 0
+local function wakeMTR()
+    if wakes >= 3 or now() - wokenAt < 3 then return end
+    wokenAt = now()
+    if answers() or not usingMTR() then return end
+    wakes = wakes + 1
+    log("no navigation plugin answers yet. In case it's MappingTheRealm, telling it to: /mtr vnavipc on")
+    yield("/mtr vnavipc on")
 end
 
 local function dist(ax, az, bx, bz) return math.sqrt((ax - bx)^2 + (az - bz)^2) end
@@ -776,6 +794,7 @@ local function moveTo(x, y, z, fly)
     for _ = 1, 100 do
         if not nav.PathfindInProgress() and nav.PathfindAndMoveTo(Vector3(x, y, z), fly) then return true end
         yield(POLL)
+        wakeMTR()
     end
     log("vnav refused the path")
     return false
@@ -867,6 +886,7 @@ local function waitNavmesh(interrupted)
             noted = true
             log("waiting for the navigation plugin to load this zone")
         end
+        if now() - start > 1 and not nav.IsReady() then wakeMTR() end
         if now() - start > 2 and nav.IsReady() then
             local here = Svc.ClientState.TerritoryType
             local missing = usingMTR() and noGroundMap ~= here and not groundMapThere()
@@ -2430,12 +2450,13 @@ end
 -- ----------------------- main loop -----------------------
 do  -- (the metadata can't say "one of these two", so SND doesn't check this for us)
     local start = now()
-    while not isBool(select(2, pcall(function() return IPC.vnavmesh.IsReady() end))) do      -- (see guard)
+    while not answers() do
         if now() - start > 10 then                           -- one of them may just be loading
-            yield("/echo [Hunt] HuntFlag needs vnavmesh or MappingTheRealm. Enable one of them (for MappingTheRealm, disable vnavmesh, and don't turn off its bridge with /mtr vnavipc).")
+            yield("/echo [Hunt] HuntFlag needs vnavmesh or MappingTheRealm (2.0 or newer), and neither answers. Enable one of them. With MappingTheRealm, vnavmesh has to be disabled.")
             return
         end
         yield("/wait 0.5")
+        wakeMTR()
     end
 end
 if idleStart then
