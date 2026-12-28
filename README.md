@@ -78,6 +78,18 @@ SND checks GitHub for a newer commit of the file when it loads (game start or pl
 
 Learned timings are stored in `%TEMP%\snd_hunt_learned.txt`. Delete that file to start learning again from the defaults.
 
+## PrepareZones (SND macro)
+
+[`snd/PrepareZones.lua`](snd/PrepareZones.lua) gets MappingTheRealm ready **before a hunt train**. It teleports to all 18 Shadowbringers, Endwalker and Dawntrail zones and waits in each until MappingTheRealm has finished and saved its map there.
+
+MappingTheRealm can build maps ahead without visiting (`/mtr groundprebuild all`), but only from the game files. It assumes all quests that change a zone are done. If yours aren't, for example with a society you're still working on, the zone needs an update when you get there, and that can take minutes in the middle of a train.
+
+- Install it like HuntFlag, with this URL: `https://github.com/FilipVozar/ffxiv/blob/main/snd/PrepareZones.lua`
+- It prints each zone's result in chat, and at the end which zones were updated and which aren't ready.
+- You pay the teleport fees. Settings: which expansions to visit, and how long to wait per zone (15 minutes).
+- Stop it with `/snd stop`. Don't run it during a hunt: both macros would teleport and move you.
+- Run it again after quests that change a zone, and after building everything ahead in MappingTheRealm, which can put its standard version back. In MappingTheRealm, keep "Automatically build missing zone data" on, so it can handle small changes by itself.
+
 ### Disclaimer
 
 Third-party plugins and automation are against the FINAL FANTASY XIV Terms of Service. Use at your own risk, and stay at your keyboard.

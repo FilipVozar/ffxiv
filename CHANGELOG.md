@@ -1,5 +1,10 @@
 # Changelog
 
+## PrepareZones
+
+### 1.0.0
+- First version: visits every Shadowbringers, Endwalker and Dawntrail zone and waits until MappingTheRealm has finished and saved its map there.
+
 ## HuntFlag
 
 ### 1.16.0

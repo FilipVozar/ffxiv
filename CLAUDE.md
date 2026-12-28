@@ -2,6 +2,7 @@
 
 FINAL FANTASY XIV macros by Filip. The one that matters is **HuntFlag** (`snd/HuntFlag.lua`), a Lua macro for the Dalamud plugin Something Need Doing (SND). It flies you to the A-rank a hunt-train conductor flagged, targets it, turns BossMod on for the fight and off after. With no new flag it follows your focus target instead (FATEs).
 
+- `snd/PrepareZones.lua`: visits every hunt zone so MappingTheRealm's maps are up to date before a train. Standalone, tested by `tests/test_prepare_zones.py` with its own small simulator.
 - `README.md`: what it does, install, settings (for users)
 - `CHANGELOG.md`: every version, with the reason for each change. Read the entries around whatever you're changing.
 - `tests/`: a simulator that runs the real macro without the game
@@ -90,6 +91,8 @@ Checked in the source of [SND](https://github.com/Jaksuhn/SomethingNeedDoing) (`
 - **It doesn't take over when vnavmesh gets disabled while the game runs** (seen in game with 2.0.0.5, reason read from the source). Dalamud reports the unload first and saves "disabled" after that; `LegacyNavigationIpc.Refresh` runs only on that report and sees vnavmesh as still wanted. It stays that way until a login, a restart, or `/mtr vnavipc on`, which `wakeMTR()` sends when nothing answers.
 - Same mesh rules as vnavmesh: body radius 0.5 y, steps up to 0.51 y, slopes up to 55 degrees. But its mesh reaches right up to the top edge of a drop, where vnavmesh stops 0.5 y short.
 - `realmesh.py --mtr` can show a rare miss next to a wavy cliff (seed 43): the line passes 0.24 y beside the edge. A character is wider than that and walks over it, the check in `straight_walk` is stricter.
+- Its own status call, `MappingTheRealm.GetMeshStatus` (ground, flight, jumps, building, progress), can be reached from a macro through reflection on `Svc.PluginInterface`: see `mapStatus()` in `PrepareZones.lua`. The six values arrive as six return values (checked with NLua built from source, not in game yet).
+- The flight map's file name includes the zone's quest state (`SceneInputs.CacheKey`), so a new quest stage means building it from scratch. The All zones tab only checks that files exist. "Needs build" shows up only with automatic building off, on any difference from the saved map.
 - `IsReady()` and `BuildProgress()` are only about the flight map. The ground map is separate and appears all at once when complete; before that every lookup returns nil (`waitNavmesh`).
 - `PointOnFloor` prefers the ground exactly at (x, z), so it's better than vnavmesh's. `NearestPoint` is worse: the closest point in 3D, up to 0.9 y off sideways on a slope. `groundAt` asks both.
 - `PointOnFloor` returns nil when its search box touches a spot that changed since the map was made (an animated object, a door), so only search small areas (`groundMapThere`).
