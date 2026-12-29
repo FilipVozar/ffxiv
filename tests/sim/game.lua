@@ -9,6 +9,7 @@
 --   combatUntil, bossOn   in combat until this time; are the BossMod presets on
 --   mobs[slot]            the object table, see addMob() and addS()
 --   attack()              the player presses an attack: starts the global cooldown (and combat)
+--   chat(text)            the player types this (e.g. "hunt stop") as /echo
 --   Flag, Instances.Map   the map flag
 --   log                   every command the macro yielded, with its time
 --   at(t, fn)             run fn at time t
@@ -279,6 +280,13 @@ yield = function(c)
         r.wakeAt = clock
     end
     coroutine.yield()
+end
+
+-- SND calls OnChatMessage in the running macro's own state, between two of its steps, and only for
+-- messages that match its chat filter (test_stop.py checks that)
+function chat(text)
+    local r = runs[#runs]
+    if r and not r.done and OnChatMessage then TriggerData = { message = text }; OnChatMessage() end
 end
 
 events = {}

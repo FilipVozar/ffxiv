@@ -21,6 +21,19 @@ FINAL FANTASY XIV tools and macros.
 - **Far away:** a party member who's too far to be loaded is tracked through the party list. It also remembers who you followed last, for when they're out of range at the start.
 - **Hunts take priority:** a new hunt flag takes over, and after the hunt it follows again. Stop it with `/snd stop "HuntFlag"`.
 
+**Stop button.** Stops all automatic movement at once, while targeting and BossMod keep working. Make an in-game macro with this line and put it on your hotbar:
+
+```
+/echo hunt stop
+```
+
+- **What it stops:** flying, running, following, mounting, and a teleport that's still being cast. Pressing it again does no harm.
+- **What still works:** fly to the mark yourself and it gets targeted. BossMod comes on once you're within 30 yalms and on the ground. (In a fight, BossMod AI does move your character.)
+- **It lasts until the next flag.** A flag that was posted before you pressed it doesn't count as the next one, unless you fight the current mark until it's dead. You can still fly to that flag yourself, and its mark is targeted as well.
+- **`/echo hunt go`** carries on without waiting for a flag.
+- It can't stop other plugins, e.g. one that teleports you to a flag in another zone.
+- Stopping vnavmesh itself (`/vnav stop`) isn't enough: to the macro that looks like an interrupted route, so it plans a new one.
+
 ### Requirements
 
 - [Dalamud](https://goatcorp.github.io/) with:

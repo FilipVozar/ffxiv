@@ -1,16 +1,21 @@
 --[=====[
 [[SND Metadata]]
 author: Filip Vozar
-version: 1.16.0
+version: 1.17.0
 description: >-
   Hunt-train flag mover for A-rank trains (and, with no flag, follows your focus target, e.g. for FATEs). Waits until you're on the flag's map,
   then gets there as fast as possible (fly directly, or teleport to a closer
   aetheryte on the same map first), targets the A rank at the flag, and turns
   BossMod on for the fight and off afterwards. At an S rank it waits at a distance
   until you attack it yourself. Ignores repeated announcements of the same flag. Cross-zone travel is left to other plugins.
+  "/echo hunt stop" (put it on a hotbar button) ends all automatic movement until the next flag; "/echo hunt go" carries on.
   https://github.com/FilipVozar/ffxiv
   Needs vnavmesh or MappingTheRealm (one of them enabled).
 plugin_dependencies: []
+function_chat_filters:
+  OnChatMessage:
+    channels: [Echo]
+    message_regex: '^\s*hunt (stop|go)\s*$'
 configs:
   Debug:
     default: true
@@ -355,7 +360,7 @@ local PROFILE_STEP  = 10     -- yalms between ground-height samples
 local ROUTE_CAP     = 300    -- route estimate: ignore surfaces more than this above the higher end
 local PROFILE_CAP   = 600    -- straight-line flights: same, more generous (mountain ranges)
 local WAYPOINT_EVERY= 50     -- yalms between waypoints sent to vnavmesh
-local VERSION       = "1.16.0"
+local VERSION       = "1.17.0"
 
 local Mounted, InCombat, Casting, BetweenAreas = 4, 26, 27, 45
 local POLL = "/wait 0.1"
@@ -386,6 +391,38 @@ do
     local SW = importType("System.Diagnostics.Stopwatch")
     local ok, sw = pcall(function() return SW.StartNew() end)
     if SW and ok and sw then now = function() return sw.Elapsed.TotalSeconds end end
+end
+
+-- ----------------------- the stop button -----------------------
+-- "/echo hunt stop" ends all movement of ours until the next flag, "/echo hunt go" carries on. SND runs
+-- OnChatMessage() between two steps of this macro, so it can happen at any yield. What it does:
+--  * M.on: nav.MoveTo and nav.PathfindAndMoveTo refuse, mount() and teleportTo() give up, so whatever we
+--    were doing can't move us any more. superseded() ends it, and M.leg() takes over: targeting and
+--    BossMod while the player does the moving.
+--  * M.late: vnavmesh can't cancel a route it's still planning, and starts it once it's ready. So
+--    every yield from then on looks often whether that's over, and stops it.
+-- (A table: see S.)
+local M = { on = false, late = false, changes = 0, presses = 0, old = {} }
+local yield = (function(y)
+    return function(command)
+        local wait = M.late and tonumber(command:match("^/wait ([%d.]+)"))
+        local till = wait and now() + wait
+        repeat
+            y(wait and "/wait 0.01" or command)
+            if M.late then M.halt() end
+        until not wait or now() >= till
+        if M.say then
+            local s = M.say
+            M.say = nil
+            y("/echo [Hunt] " .. s)
+        end
+    end
+end)(yield)
+-- SND calls this for "/echo hunt stop" and "/echo hunt go", see function_chat_filters at the top
+function OnChatMessage()
+    local ok, what = pcall(function() return tostring(TriggerData.message):lower():match("^%s*hunt (%a+)%s*$") end)
+    if not ok or what ~= "stop" and what ~= "go" then return end
+    if M[what] then M[what]() else M.early = what end     -- (we're only just starting)
 end
 
 -- ----------------------- navigation plugin -----------------------
@@ -425,9 +462,9 @@ local nav = {
 do
     local moveTo = guard("MoveTo", false, isNil, function(list, fly) return IPC.vnavmesh.MoveTo(list, fly) end)
     local pathTo = guard("PathfindAndMoveTo", false, isBool, function(p, fly) return IPC.vnavmesh.PathfindAndMoveTo(p, fly) end)
-    nav.MoveTo = function(list, fly) return moveTo(list, fly) == nil end
+    nav.MoveTo = function(list, fly) return not M.on and moveTo(list, fly) == nil end
     -- (a lost error looks like `fly` here, so see if it's really planning)
-    nav.PathfindAndMoveTo = function(p, fly) return pathTo(p, fly) and (nav.PathfindInProgress() or nav.IsRunning()) end
+    nav.PathfindAndMoveTo = function(p, fly) return not M.on and pathTo(p, fly) and (nav.PathfindInProgress() or nav.IsRunning()) end
 end
 -- Is it MTR? (vnavmesh isn't enabled, yet something answers for it)
 local function usingMTR()
@@ -493,7 +530,7 @@ end
 -- wait for any queued vnavmesh pathfind to finish, so new commands aren't rejected or overwritten
 local function waitNoPathfind()
     for _ = 1, 50 do
-        if not nav.PathfindInProgress() then return end
+        if M.on or not nav.PathfindInProgress() then return end
         yield(POLL)
     end
 end
@@ -549,6 +586,7 @@ end
 local function follow(list, fly)
     for _ = 1, 20 do
         if nav.MoveTo(list, fly) then return true end
+        if M.on then return false end
         yield(POLL)
     end
     log("couldn't start moving along the route")
@@ -776,6 +814,7 @@ end
 local function superseded()
     local f = pendingFlag()
     if Svc.Condition[Casting] or Svc.Condition[BetweenAreas] then leg.lastTp = now() end
+    if M.on and not leg.manual then return true end
     if not f then return false end
     if SWITCH_NOW then log("new flag set, switching to it") return true end
     if not leg.noted then
@@ -796,11 +835,51 @@ local function superseded()
     return false
 end
 
+-- The stop button. M.old: the flags that were posted before it was pressed. It's for those too, or
+-- we'd fly off a moment later. But if the player then fights the mark until it's dead (M.fought),
+-- it was only about how to get to this one.
+function M.stop()
+    if not M.on then
+        M.on, M.changes = true, M.changes + 1
+        M.say = "Stopped. Nothing moves you until the next flag, or \"/echo hunt go\". Targeting and BossMod keep working."
+    end
+    M.presses = M.presses + 1
+    M.late, M.calm, M.fought, M.old = true, 0, false, {}
+    local ok, f = pcall(getFlag)
+    for _, o in pairs({ queued, ok and f or nil, not leg.over and target or nil }) do M.old[#M.old + 1] = o end
+    nav.Stop()
+end
+function M.go()
+    if M.on then M.on, M.late, M.changes, M.say = false, false, M.changes + 1, "Carrying on." end
+end
+-- M.late: stop the route that was still being planned, once it starts
+function M.halt()
+    if nav.PathfindInProgress() then M.calm = 0 return end
+    nav.Stop()
+    M.calm = M.calm + 1
+    M.late = M.calm < 5                                  -- (it may take a few frames to start)
+end
+function M.isOld(f)
+    for _, o in ipairs(M.old) do if near(f, o, 1) then return true end end
+    return false
+end
+-- we're about to go for this flag: automatically again?
+function M.nextFlag(f)
+    if not M.on then return end
+    if M.isOld(f) and not M.fought then
+        M.say = "The next flag was posted before you stopped: not going there. \"/echo hunt go\" if you want to."
+    else
+        M.on, M.late = false, false
+    end
+end
+if M.early == "stop" then M.stop() end
+
 -- vnav movement with retry: PathfindAndMoveTo is refused while another pathfind is
 -- still running, so keep trying for up to ~10 s.
 local function moveTo(x, y, z, fly)
     for _ = 1, 100 do
         if not nav.PathfindInProgress() and nav.PathfindAndMoveTo(Vector3(x, y, z), fly) then return true end
+        if M.on then return false end
         yield(POLL)
         wakeMTR()
     end
@@ -1166,6 +1245,7 @@ end
 function OnStop()
     if moved then nav.Stop() end
     if bossmodOn then for _, cmd in ipairs(BOSSMOD_OFF) do yield(cmd) end end
+    for _ = 1, 600 do if M.late then yield(POLL) end end  -- (see M: until that's over)
 end
 
 -- The mark being fought: "alive" and its position, "dead", or "missing" (not in the object
@@ -1215,11 +1295,12 @@ local function fight(id, patience)
     bossmod(true)
     if AUTO_BOSSMOD then log("BossMod on") end
     local start, why, nextFlag = now(), "timeout", false
-    local missingSince = nil
+    local missingSince, state, presses = nil, nil, M.presses
     while now() - start < FIGHT_TIMEOUT do
         yield("/wait 0.25")
         if Svc.ClientState.TerritoryType ~= target.zone then why = "left the zone" break end
-        local state, pos = markState(id)
+        local pos
+        state, pos = markState(id)
         if state == "alive" then
             fightPos, missingSince = pos, nil
         else
@@ -1234,7 +1315,8 @@ local function fight(id, patience)
         end
     end
     if why == "mark dead" then
-        leg.killed = true
+        leg.killed, leg.leftS = true, nil
+        M.fought = state == "dead" and M.presses == presses
         forgetOtherMarks(id)
     end
     fightPos = nil
@@ -1251,6 +1333,10 @@ local function mount()
     if Svc.Condition[Mounted] then return true end
     for i = 0, 29 do
         if Svc.Condition[Mounted] then return true end
+        if M.on then
+            if Svc.Condition[Casting] then pcall(function() Actions.CancelCast() end) end
+            return false
+        end
         if (i == 0 or i == 12) and not Svc.Condition[Casting] then  -- retry once if the first press was eaten
             if MOUNT == "Mount Roulette" then yield('/gaction "Mount Roulette"')
             else yield('/mount "' .. MOUNT .. '"') end
@@ -1390,6 +1476,7 @@ function S.gather(mark, stop)
             noted = true
             log("in combat, but you haven't attacked it: BossMod stays off")
         end
+        if M.on then spot = nil end                       -- the player does the moving
         if spot then                                      -- on our way to the waiting spot
             q = myPos()
             if dist(q.X, q.Z, still.X, still.Z) > 1 or math.abs(q.Y - still.Y) > 1 or nav.PathfindInProgress() then
@@ -1445,18 +1532,20 @@ end
 --  * the one we follow leaves. If the flag may not have been for the S rank: if they aren't here.
 function S.leg(mark, fromFlag)
     local id, lastLook = mark.EntityId, now()
+    local changes = M.changes
     local came, leaderHere = false, now()                 -- was the leader here; and when last (or nobody to follow)
     local mp = mark.Position
     leg.atS, S.at = true, { x = mp.X, z = mp.Z }
     local why = S.gather(mark, function(m)
         S.at = m
         if legInterrupted() then return "interrupted" end
+        if M.changes ~= changes and not M.on then return "go" end      -- "hunt go": to the waiting spot
         local f = pendingFlag()
         if now() - lastLook > 0.5 then
             lastLook = now()
             local ok, best = pcall(findMark)
             if ok and best and best.EntityId ~= id and not S.is(best) then return "other" end
-            if f and f.zone == target.zone then
+            if f and f.zone == target.zone and not (M.on and M.isOld(f)) then
                 local okHp, untouched = pcall(function() local e = entityById(id) return e.CurrentHp >= e.MaxHp end)
                 if okHp and untouched then return "flag" end
             end
@@ -1476,12 +1565,12 @@ function S.leg(mark, fromFlag)
     if why == "attacked" then
         fight(id, S.patience)
     elseif why == "dead" then
-        leg.killed = true
+        leg.killed, leg.leftS = true, nil
         forgetOtherMarks(id)
     elseif why == "leader" then
         leg.killed, leg.notFound = true, true
         S.followOn()
-    elseif why == "flag" or why == "interrupted" then
+    elseif why == "flag" or why == "interrupted" or why == "go" then
         leg.leftS = true
         if why == "flag" then log("new flag, leaving the S rank") end
     end
@@ -1793,6 +1882,7 @@ local function teleportTo(bestAeth)
     local tpStart = now()
     local cast, loading = false, false
     for attempt = 1, 2 do
+        if M.on then return false end
         pcall(function() Actions.Teleport(bestAeth.AetheryteId) end)
         for _ = 1, 15 do
             if Svc.Condition[Casting] or Svc.Condition[BetweenAreas] then cast = true break end
@@ -1803,7 +1893,10 @@ local function teleportTo(bestAeth)
             tostring(Svc.Condition[InCombat]), tostring(Svc.Condition[Mounted]), tostring(Svc.Condition[Casting])))
     end
     if cast then
-        while Svc.Condition[Casting] do yield(POLL) end
+        while Svc.Condition[Casting] do
+            if M.on then pcall(function() Actions.CancelCast() end) end
+            yield(POLL)
+        end
         loading = Svc.Condition[BetweenAreas]
         for _ = 1, 20 do
             if loading then break end
@@ -1811,7 +1904,8 @@ local function teleportTo(bestAeth)
             loading = Svc.Condition[BetweenAreas]
         end
         while Svc.Condition[BetweenAreas] or not Player.Available do yield(POLL) end
-        local _, building = waitNavmesh()
+        if M.on and not loading then return false end
+        local _, building = waitNavmesh(function() return M.on end)
         if loading then
             local s = now() - tpStart
             if not building then                          -- that's not what a teleport usually takes
@@ -2262,6 +2356,67 @@ local function flyLong(p, d)
     return true
 end
 
+-- The leg after the stop button: the player does the moving (or doesn't). Target the mark once it's in
+-- sight, and fight once they're next to it and on the ground. An S rank: S.leg() waits for their attack.
+-- Ends when the mark is dead or not there, with "hunt go", or with a new flag (the mark comes first if
+-- it's in sight). For a flag that was posted before the stop, also when the player went to that one.
+function M.leg()
+    leg.manual = true
+    local start, last, goneSince, thereSince = now(), nil, nil, nil    -- last: the mark, where we last saw it
+    while M.on and now() - start < ZONE_WAIT do
+        local f, q, zone = pendingFlag(), Entity.Player and myPos(), Svc.ClientState.TerritoryType
+        local here = q and zone == target.zone and not Svc.Condition[BetweenAreas]
+        local mark, fromFlag = nil, nil
+        if here then
+            if last then
+                local state = markState(last.id)
+                goneSince = state == "missing" and dist(q.X, q.Z, last.x, last.z) < VISIBLE_RANGE and (goneSince or now()) or nil
+                if state == "dead" or goneSince and now() - goneSince > 2 then
+                    log("the mark is dead")
+                    leg.killed, leg.leftS = true, nil
+                    forgetOtherMarks(last.id)
+                    return
+                end
+            end
+            local ok, m, ff = pcall(findMark)
+            if ok and m and (not S.is(m) or S.isFlagged(m, ff)) then mark, fromFlag = m, ff end
+            local there = dist(q.X, q.Z, target.x, target.z) <= VISIBLE_RANGE
+            if mark or there then leg.reached = true end
+            thereSince = there and not mark and (thereSince or now()) or nil
+            if thereSince and now() - thereSince > TARGET_WAIT then
+                log("the mark isn't here")
+                leg.killed, leg.notFound = true, true
+                return
+            end
+        end
+        if f and not M.isOld(f) and (SWITCH_NOW or not mark) then break end
+        if f and not mark then
+            if zone == f.zone and not Svc.Condition[BetweenAreas] then
+                if zone ~= target.zone then
+                    if zone ~= leg.startZone or now() - start > 10 then break end
+                elseif q and dist(q.X, q.Z, f.x, f.z) < math.min(100, dist(q.X, q.Z, target.x, target.z)) then break end
+            end
+        end
+        if mark and S.is(mark) then
+            S.leg(mark, fromFlag)
+            if leg.killed or f and not M.isOld(f) then return end
+        elseif mark then
+            local id, there = mark.EntityId, mark.DistanceTo <= 30 and not Svc.Condition[Flying]
+            local mp, cur = mark.Position, Entity.Target
+            last = { id = id, x = mp.X, z = mp.Z }
+            -- (until we're there, only once: the player may want to look at something else)
+            if there or tgt.lastSetId ~= id or cur and cur.EntityId == id then targetStep(there, mark, fromFlag) end
+            if there and tgt.done then
+                fight(id)
+                if leg.killed then return end
+                tgt = { done = false, errors = 0, lastSetId = nil, clears = 0 }
+            end
+        end
+        yield(POLL)
+    end
+    leg.leftS = true                                      -- we left the mark alive: its flag still counts when posted again
+end
+
 -- One leg: get from wherever we are to `target`, target the mark, fight it.
 -- Every `return` inside ends the leg; the main loop below decides what's next.
 local function handle()
@@ -2494,7 +2649,7 @@ local function followLeader(allowSaved)
         if s and s ~= myself and leaderInfo(s) then name, why = s, "followed last time" end
     end
     if not name then return nil end
-    currentLeader, moved = name, true
+    currentLeader, moved, leg.over = name, true, true
     saveLeader(name)
     local lastSave = now()
     log("no new flag: following " .. name .. " (" .. why .. ")")
@@ -2561,11 +2716,12 @@ local function followLeader(allowSaved)
 
     -- Wait at the S rank as long as the leader does. (The leader attacking it isn't our cue either.)
     local function waitAtS(mark)
-        local why, id = nil, mark.EntityId
+        local why, id, changes = nil, mark.EntityId, M.changes
         plan, dest, holding, lastNote = nil, nil, false, nil
         why = S.gather(mark, function(m)
             local f = getFlag()
             if f and not isSettled(f) then return "flag" end
+            if M.changes ~= changes and not M.on then return "go" end
             if Svc.Condition[BetweenAreas] or not Player.Available or Entity.Player == nil then return "loading" end
             if now() - lastSave > 10 then lastSave = now(); saveLeader(name) end
             local ok, fo2 = pcall(function() return Entity.FocusTarget end)
@@ -2707,6 +2863,8 @@ local function followLeader(allowSaved)
             log("fight over" .. (AUTO_BOSSMOD and ", BossMod off" or ""))
         end
 
+        if M.on then plan, dest, holding, lastNote = nil, nil, false, nil return end
+
         local okHp, hp = pcall(function() return Entity.Player.CurrentHp end)
         if okHp and hp == 0 then stopMoving() say("dead", "you're down, waiting") return end
         if not L then stopMoving() say("lost", "can't see " .. name .. " (not nearby and not in your party)") return end
@@ -2799,6 +2957,7 @@ if idleStart then
         return
     end
     target = f
+    M.nextFlag(f)
 end
 -- hunt (one leg per flag), then follow the focus target until the next flag
 while true do
@@ -2808,9 +2967,12 @@ while true do
         leg = { startZone = Svc.ClientState.TerritoryType, noted = false, killed = false, interrupted = false }
         touch(true)
         S.noteLeader()
-        handle()
+        local changes = M.changes
+        if M.on then M.leg() else handle() end
         local f = pendingFlag()
-        if not f and leg.interrupted and not leg.killed then
+        if M.changes ~= changes and not leg.killed then
+            -- told to stop or to go on: the same flag, the other way
+        elseif not f and leg.interrupted and not leg.killed then
             log("redoing the leg after the interruption")
         else
             if not f then                                    -- last chance for a flag set just now
@@ -2822,6 +2984,7 @@ while true do
             -- a flag we never got to can still come back, and so can that of an S rank we left alive
             if leg.reached and not leg.leftS then settle(legFlags()) end
             target, seen, queued = f, {}, nil
+            M.nextFlag(f)
         end
     end
     if leg.reached then touch(true)
@@ -2830,7 +2993,14 @@ while true do
     -- hunt done: follow again until the next flag. What we just hunted stays ignored if it's
     -- re-posted or simply still on the map; anything else is new.
     settle(legFlags())
+    leg.over = true
     local f = followLeader(false)
+    while not f and M.late do                             -- (the run can't end yet, see M)
+        yield(POLL)
+        f = getFlag()
+        if isSettled(f) then f = nil end
+    end
     if not f then break end
     target, seen, queued = f, {}, nil
+    M.nextFlag(f)
 end

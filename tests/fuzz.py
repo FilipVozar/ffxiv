@@ -8,6 +8,7 @@ run ends. It doesn't check that the macro does the right thing: that's pytest an
     python3 tests/fuzz.py --macro b4c1987      another version
     python3 tests/fuzz.py --cliffs             marks close by among cliffs and rocks, often on foot
     python3 tests/fuzz.py --srank              every mark is an S rank: BossMod must never start on its own next to one
+    python3 tests/fuzz.py --stop               with the stop button pressed now and then: nothing may move us after that
     python3 tests/fuzz.py --mtr                with MappingTheRealm instead of vnavmesh (also with --cliffs)
     python3 tests/fuzz.py --show 1279          print one run (add --cliffs or --srank if it was one of those)
 """
@@ -131,6 +132,62 @@ def s_scenario(r):
     return {**s, "events": S_RANKS + "\n" + s["events"] + "\n" + more}
 
 
+# Pressing the stop button. Errors: any movement command, teleport or mounting until "hunt go", another
+# flag, or the end of a fight that began after the stop; and moving more than 5 y (vnavmesh can't
+# cancel a route that it's still planning, so it starts and is stopped at once).
+STOPS = """
+    local stopped, pressedAt, from, fight = false, 0, nil, false
+    local function bad(what) if stopped then log[#log + 1] = "ERROR: : " .. what .. " while stopped"; stopped = false end end
+    press = function(s)
+        if runs[1] and not runs[1].done and OnChatMessage then stopped, pressedAt, from, fight = s == "hunt stop", clock, nil, false; chat(s) end
+    end
+    local fx, fz, set = Flag.XFloat, Flag.TerritoryId, Instances.Map.IsFlagMarkerSet
+    for _, n in ipairs({ "MoveTo", "PathfindAndMoveTo" }) do
+        local f = IPC.vnavmesh[n]
+        IPC.vnavmesh[n] = function(...) bad(n) return f(...) end
+    end
+    local tp = Actions.Teleport
+    Actions.Teleport = function(...) bad("teleport") return tp(...) end
+    local y = yield
+    yield = function(c)
+        if c:find("^/gaction") or c:find("^/mount") then bad("mounting") end
+        if c:find("BossMod on") then fight = true end
+        if (fight or c:find("fight over", 1, true)) and c:find("(mark dead)", 1, true) then stopped = false end    -- ("fight over": AutoBossMod is off)
+        return y(c)
+    end
+    local t = tick
+    tick = function()
+        t()
+        if Flag.XFloat ~= fx or Flag.TerritoryId ~= fz or Instances.Map.IsFlagMarkerSet ~= set then
+            fx, fz, set, stopped = Flag.XFloat, Flag.TerritoryId, Instances.Map.IsFlagMarkerSet, false
+        end
+        if stopped and clock - pressedAt > 0.3 and not loading and not goal then
+            if not from or from.zone ~= zone then from = { x = px, z = pz, zone = zone } end
+            if math.abs(px - from.x) + math.abs(pz - from.z) > 5 then bad("moved") end
+        end
+        if goal then px = px + math.max(-1, math.min(1, goal - px)); from = nil; if math.abs(px - goal) < 1 then goal = nil end end
+    end"""
+
+
+def stop_scenario(r):
+    s = scenario(r)
+    if r.random() < .5:                                            # vnavmesh that takes its time
+        s["world"] += f"\nuseQueue(function() return {r.choice([.2, 1, 6])} end, function(f, to) {ROUTES[r.choice(['ok', 'detour', 'short'])]} end)"
+    lua = []
+    if r.random() < .4:                                            # some of the marks are S ranks, and the player attacks
+        lua.append("local add, n = addMob, 0; addMob = function(slot, ...) add(slot, ...); n = n + 1; if n % 2 == 0 then mobs[slot].HuntRank = 3 end end")
+        lua.append(f"for t = 5, {s['seconds']}, 4 do at(t, function() for _, m in pairs(mobs) do if m.HuntRank == 3 and m.CurrentHp > 0 and m.DistanceTo < 30 then attack(m) end end end) end")
+        lua.append("for _, m in pairs(mobs) do m.HuntRank = 3 end")
+    for _ in range(r.randint(1, 4)):
+        t = r.uniform(0, s["seconds"] * .8)
+        lua.append(f"at({t:.2f}, function() press('hunt stop') end)")
+        if r.random() < .5:                                        # the player flies to the mark
+            lua.append(f"at({t + r.uniform(1, 10):.2f}, function() for _, m in pairs(mobs) do goal = m.Position.X - 15 end end)")
+        if r.random() < .4:
+            lua.append(f"at({t + r.uniform(0, 30):.2f}, function() press('hunt go') end)")
+    return {**s, "events": s["events"] + "\n" + STOPS + "\n" + "\n".join(lua)}
+
+
 CLIFFS = """
     local levels = {}
     function levelAt(x, z)
@@ -184,7 +241,7 @@ def cliff_scenario(r):
 
 def run(seed, macro, kind=None):
     cliffs = kind == "cliffs"
-    s = {None: scenario, "cliffs": cliff_scenario, "srank": s_scenario}[kind](random.Random(seed))
+    s = {None: scenario, "cliffs": cliff_scenario, "srank": s_scenario, "stop": stop_scenario}[kind](random.Random(seed))
     d = tempfile.mkdtemp(prefix="huntflag_")
     try:
         if s["saved"]:
@@ -204,6 +261,8 @@ def run(seed, macro, kind=None):
             for _ in range(r.randint(0, 3)):
                 lua.execute(f"at({r.uniform(0, s['seconds'] * .6):.2f}, function() mtrRefuse = clock + {r.choice([.2, 1, 5, 20])} end)")
         lua.execute(f'startRun("run1") for i = 1, 20 * {s["seconds"]} do tick() if runs[1].done then break end end')
+        if kind == "stop":                                         # the guard still watches after the run's end
+            lua.execute("for i = 1, 200 do tick() end")
         res = simlib.Result(g)
         problems = [line.split(":", 2)[-1].strip() for line in res.lines if "ERROR" in line][:1]
         if g.runs[1].done and not problems:
@@ -220,7 +279,7 @@ def job(args):
     seed, problems, res = run(*args)
     return seed, problems, {k: res.count(w) for k, w in dict(kills="(mark dead)", hunts="hunting it", follows="following " + simlib.LEADER_NAME,
                                                             routes="planned route ready", teleports="teleport took", stuck="not getting any closer",
-                                                            landed_wrong="landed where", close_but_unreachable="not a straight walk", s_ranks="S rank", s_fights="BossMod on").items()}
+                                                            landed_wrong="landed where", close_but_unreachable="not a straight walk", s_ranks="S rank", s_fights="BossMod on", stops="Stopped.").items()}
 
 
 def main():
@@ -229,6 +288,7 @@ def main():
     a.add_argument("--seed", type=int, default=0, help="first seed")
     a.add_argument("--cliffs", action="store_true", help="marks close by among cliffs and rocks")
     a.add_argument("--srank", action="store_true", help="every mark is an S rank")
+    a.add_argument("--stop", action="store_true", help="the stop button is pressed now and then")
     a.add_argument("--mtr", action="store_true", help="MappingTheRealm instead of vnavmesh")
     a.add_argument("--macro", help="file or git revision")
     a.add_argument("--show", type=int, metavar="SEED")
@@ -236,7 +296,7 @@ def main():
     if a.mtr:
         os.environ["HUNTFLAG_NAV"] = "mtr"
     macro = simlib.load_macro(a.macro)
-    kind = "cliffs" if a.cliffs else "srank" if a.srank else None
+    kind = "cliffs" if a.cliffs else "srank" if a.srank else "stop" if a.stop else None
     if a.show is not None:
         _, problems, res = run(a.show, macro, kind)
         print(res.text, "\nproblems:", problems or "none")

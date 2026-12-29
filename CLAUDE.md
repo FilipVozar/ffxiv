@@ -16,6 +16,7 @@ python3 tests/train.py HEAD                   # whole hunt trains: % of called m
 python3 tests/fuzz.py                         # random runs: no crash, no hang, BossMod and vnav off at the end
 python3 tests/fuzz.py --cliffs                # the same for marks close by among cliffs and rocks, often on foot
 python3 tests/fuzz.py --srank                 # the same with S ranks: BossMod must never come on before the player attacks
+python3 tests/fuzz.py --stop                  # the same with the stop button: nothing may move us after it
 python3 tests/compare.py HEAD                 # exactly which scenarios behave differently from HEAD
 python3 tests/realmesh.py HEAD                # landing next to cliffs, rocks and on hills, on a real navmesh
 HUNTFLAG_MACRO=b4c1987 python3 -m pytest -q tests     # run the tests against any older version
@@ -56,6 +57,7 @@ One file, top to bottom: metadata and settings; helpers (`myPos`, route reading 
 - **`finish()`:** targeting, steering to the mark's real position, arrival, then `fight()`.
 - **Is this flag new?** `owns(f)`: it's (a re-announcement of) the current target, remembered in `seen`. `isSettled(f)`: already dealt with, in `settled`. Otherwise it goes to `queued`. `legFlags()` is what a finished leg leaves behind; `STATE_FILE` carries it to the next run.
 - **S ranks:** `S.gather()` waits next to one (from `S.leg()` in a hunt, `waitAtS()` in follow mode) until `S.attackWatch()` sees the player's attack. All of it is in the table `S`, because the file is close to Lua's limit of 200 local variables. New top-level code needs a table too.
+- **Stop button:** SND calls `OnChatMessage()` for `/echo hunt stop` and `hunt go` in the running macro's own Lua state, at any `yield`. `M.on` makes every movement call refuse (in `nav.X`, `mount()`, `teleportTo()`), `superseded()` ends the leg, and `M.leg()` does targeting and fights until the next flag. New code that moves the player has to go through those. Our `yield` is a wrapper that also stops a route vnavmesh was still planning (`M.late`).
 - **Leaving a leg:** after every wait, check `superseded()` (a new flag that should interrupt) and `legInterrupted()` (zone change, loading screen).
 - **`OnStop()`** is called by SND when a run ends for any reason.
 
@@ -70,6 +72,7 @@ Checked in the source of [SND](https://github.com/Jaksuhn/SomethingNeedDoing) (`
 - Only one instance per macro: `/snd run` is ignored while it's running, so the running macro watches the flag itself.
 - `Entity[i]` needs a whole number (`int.Parse`). `HuntRank`: B=1, A=2, S=3. `Svc.Condition`: 4 mounted, 26 in combat, 27 casting, 45 loading screen, 77 flying.
 - `Svc.Party[i].Position` works for the whole zone; `Entity.FocusTarget` only for loaded characters (hence the saved leader name). `Entity.GetPartyMember` returns garbage.
+- A global function named after a trigger event (`OnChatMessage`, ...) is called while the macro runs, in the same Lua state, between two resumes (`MacroScheduler.OnFunctionExecutionRequested`). It can't yield. `function_chat_filters` in the metadata picks the messages. It works the same with NLua built from source.
 - .NET types need `luanet.load_assembly("System.Private.CoreLib")` before `import_type`; `Vector3` isn't always global.
 
 **vnavmesh**
@@ -108,6 +111,8 @@ Checked in the source of [SND](https://github.com/Jaksuhn/SomethingNeedDoing) (`
 - Only the last leg's flags stay settled (plus what's on the map). Remembering more skipped new marks at the same spawn point.
 - With both A ranks near the flag, the one closest to it wins, even if the other loaded in first. An S rank only beats an A rank when it's right at the flag (`S.atFlag`).
 - **Starting the fight with an S rank is always the player's decision** (Filip), also when the leader or anyone else has attacked it. A new flag on this map while it's untouched means the train moves on; once somebody fights it, it's the usual early announcement.
+- The stop button is one explicit command, not a guess. A route that vanishes also happens when vnavmesh is stuck, its mesh reloads, or another plugin stops it, and giving up then would lose marks. So `/vnav stop` alone is still planned again.
+- It lasts until a flag that was posted after it (`M.old`): flying off a moment after pressing stop is the worst that could happen. Exception: the player fought the mark until it was dead (`M.fought`, set in `fight()`). "Out of sight" or "others killed it" isn't enough.
 - A landing spot must be a straight walk from the mark (`walkable`, `walkLine`), because BossMod walks straight and needs line of sight. Comparing heights isn't enough: that's how we landed under small cliffs.
 - Cross-zone travel and mounting in follow mode belong to other plugins.
 
@@ -123,7 +128,7 @@ Checked in the source of [SND](https://github.com/Jaksuhn/SomethingNeedDoing) (`
 - An old flag in another zone is waited for (15 min) before following starts. Clearing the flag first avoids it.
 - Follow mode, in a FATE fight: a flag for another zone turns BossMod off and waits for the teleport, though you're still in combat and can't teleport. Not decided what it should do.
 - **Known spawn points** (parked): precomputed routes, better fly-or-teleport choices, recognising flags without a mark. Data: HuntHelper's `SpawnPointData.json` (MIT).
-- **Manual takeover** (proposed, not decided): `/vnav stop` mid-flight could mean "I'm flying this one myself", keeping targeting and BossMod. Filip doesn't want vnavmesh's "cancel on movement input" option or keypress detection.
+- **Manual takeover** is what the stop button does. Filip doesn't want vnavmesh's "cancel on movement input" option or keypress detection.
 
 ## Reading a debug log
 

@@ -7,6 +7,12 @@
 
 ## HuntFlag
 
+### 1.17.0
+- **Stop button: `/echo hunt stop`.** Put it in an in-game macro on your hotbar. It ends all automatic movement at once: flying, running, following, mounting, and a teleport that's still being cast. Before, the only way was `/snd stop`, which also ended targeting and BossMod. Stopping vnavmesh itself didn't work, because the macro took that for an interrupted route and planned it again.
+  - Fly to the mark yourself and it's targeted as always. BossMod comes on once you're within 30 y and on the ground. At S ranks it still waits for your own attack.
+  - It lasts until the next flag. A flag that was posted before you pressed the button doesn't count, unless you fight the current mark until it's dead: then you only took over the way there.
+  - `/echo hunt go` carries on without a new flag.
+
 ### 1.16.0
 - **S ranks are never attacked automatically.** People gather at an S rank and pull it together, so when to attack is your decision now.
   - The macro flies there and stops about 20 y from the edge of its hitbox. Before, it didn't know it was at an S rank and landed 6-10 y from the flag. S ranks attack whoever comes that close, so landing could already start the fight.
